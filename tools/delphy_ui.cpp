@@ -2,6 +2,7 @@
 #include <iostream>
 #include <tuple>
 
+#include "absl/container/flat_hash_map.h"
 #include "absl/log/initialize.h"
 #include "SDL.h"
 #include "SDL_ttf.h"
@@ -590,165 +591,262 @@ static auto render_pop_curve() -> void {
   }
 }
 
-// Blob tree panel
-// ===============
+// Blob tree panels
+// ================
 //
-// The blob tree (see poplar.h) of the current posterior tree is derived by `refresh_blob_view()` whenever that tree
-// changes, and everything needed to draw it is cached in `blob_view`, so rendering never has to look at the live tree.
+// Two panels draw a tree of blobs (see poplar.h):
+//  - the blob tree of the current posterior tree, and
+//  - the summary blob tree, which keeps only the blobs of that blob tree whose fingerprints have high posterior
+//    support, and compacts the others away.
+// They are always shown or hidden together (see the 'f' key).
+//
+// The posterior support of blob fingerprints is accumulated, one blob tree at a time, by `blob_support_aggregator`.
+// It is fed with the same posterior trees that are used to build the MCC tree, i.e., the tree snapshots taken after
+// each refresh: it gets the blob tree of each new snapshot, and it is reset whenever the snapshots are (see
+// `clear_tree_snapshots()`).  Unlike the MCC tree, which only uses the latest `max_tree_snapshots` snapshots, it does
+// not forget old snapshots, since remembering them is cheap.
+//
+// Both panels are drawn from a `Blob_view`, a private cache with everything needed to draw a tree of blobs.  The views
+// are refreshed by `refresh_blob_views()` whenever the current posterior tree changes, so rendering never has to look
+// at the live tree.
 //
 // Nothing about the layout depends on the tips contained in the blobs: tips can migrate from one blob to another
 // between consecutive blob trees, which would make the picture jump around for no good reason.  The layout depends
-// only on the structure of the blob tree and on blob fingerprints.
+// only on the structure of the tree of blobs and on blob fingerprints.
 
-struct Blob_render_info {
+// A blob in a `Blob_view`
+struct Blob_view_node : public Nary_node {
+  Blob_fingerprint fingerprint = k_empty_blob_fingerprint;
   double t_lo = 0.0;              // Time at which the blob starts, derived from its member nodes and branches
-  int depth = 0;                  // Depth in the blob tree, relative to the blob containing the reference tip
-  int num_descendant_blobs = 0;   // Blobs strictly below this one in the blob tree (used for ladderizing)
+  int depth = 0;                  // Depth in the tree of blobs, relative to the blob containing the reference tip
+  int num_descendant_blobs = 0;   // Blobs strictly below this one (used for ladderizing)
   double y = 0.0;                 // Vertical position
-  std::array<double, 3> color{};  // Derived from the blob's fingerprint
+  std::array<double, 3> color{};  // Derived from the blob's fingerprint (so equal sequences get equal colors)
 };
 
-struct Blob_view {
-  Blob_tree blob_tree;            // Children of each blob are sorted for display
-  Blob_vector<Blob_render_info> info;
+// A tree of blobs ready to draw.  Blob indices are those of the blob tree (or summary blob tree) that the view was
+// made from.  The children of each blob are sorted for display.
+struct Blob_view : public Tree<Blob_view_node> {
+  using Tree::Tree;
+
   int num_leaf_blobs = 0;
 };
 
-// What the x axis of the blob panel means:
+// What the x axis of the blob panels means:
 //  - time: each blob is drawn at the time it starts, aligned with the other panels
-//  - depth: each blob is drawn at its depth in the blob tree, with equally spaced depths (the classic cladogram view)
+//  - depth: each blob is drawn at its depth in the tree of blobs, with equally spaced depths (the classic cladogram
+//    view)
 enum class Blob_x_axis { time, depth };
 
-static Blob_view blob_view;
-static bool show_blob_tree = true;
+static Blob_view blob_view;          // Blob tree of the current posterior tree
+static Blob_view summary_blob_view;  // Summary blob tree (empty if no posterior trees have been aggregated yet)
+static Blob_support_aggregator blob_support_aggregator;
+static bool show_blob_tree = true;  // Shows or hides both the blob tree panel and the summary blob tree panel
 static auto blob_x_axis = Blob_x_axis::time;
 
-// Depths in the blob tree are measured relative to the blob containing a fixed reference tip (the first tip in the
+// Depths in a tree of blobs are measured relative to the blob containing a fixed reference tip (the first tip in the
 // input), which therefore always has depth 0.  (Measuring depths from the root blob instead would make every depth
 // fluctuate whenever the root blob does.)  The root blob then has a negative depth, and both it and the maximum
-// depth of the blob tree still fluctuate from one posterior tree to the next, which would make the depth axis
+// depth of the tree of blobs still fluctuate from one posterior tree to the next, which would make the depth axis
 // breathe distractingly.  Instead, the depth axis spans the lowest and highest depths observed so far (low and high
-// watermarks), which are reset whenever the time scale is rescaled (see the 's' key).
-static int blob_depth_low_watermark = 0;
-static int blob_depth_high_watermark = 0;
+// watermarks, kept separately for each panel), which are reset whenever the time scale is rescaled (see the 's' key).
+struct Blob_depth_watermarks {
+  int low = 0;
+  int high = 0;
+};
+static Blob_depth_watermarks blob_watermarks;
+static Blob_depth_watermarks summary_blob_watermarks;
 
-static auto blob_leaf_spacing() -> double {
-  return (blob_view.num_leaf_blobs > 1) ? 0.9 / (blob_view.num_leaf_blobs - 1) : 0.0;
+static auto blob_leaf_spacing(const Blob_view& view) -> double {
+  return (view.num_leaf_blobs > 1) ? 0.9 / (view.num_leaf_blobs - 1) : 0.0;
 }
 
-static auto refresh_blob_view() -> void {
-  if (not show_blob_tree) { return; }
-
-  const auto& tree = ui_run->tree();
-
-  blob_view = Blob_view{};
-  blob_view.blob_tree = derive_blob_tree(tree);
-  auto& blob_tree = blob_view.blob_tree;
-  assert_tree_integrity(blob_tree);
-
-  auto& info = blob_view.info;
-  info.assign(std::ssize(blob_tree), Blob_render_info{});
-
-  // Start time and color of each blob.  A blob starts at the earliest time of the nodes and branches behind it.
-  // A child blob starts where its parent's region ends, so it never starts before its parent.
-  for (const auto& blob : index_order_traversal(blob_tree)) {
-    const auto& b = blob_tree.at(blob);
-    auto& blob_info = info[blob];
-
-    blob_info.t_lo = std::numeric_limits<double>::max();
-    for (const auto& node : b.nodes) {
-      blob_info.t_lo = std::min(blob_info.t_lo, tree.at(node).t);
-    }
-    for (const auto& branch : b.branches) {
-      blob_info.t_lo = std::min(blob_info.t_lo, tree.at_parent_of(branch).t);
-    }
-
-    // Fingerprints are good hashes, so any 3 of their bytes make a good color (keeping away from white)
-    auto channel = [fp = b.fingerprint](int shift) {
-      return 0.15 + 0.70 * static_cast<double>((fp >> shift) & 0xFF) / 255.0;
-    };
-    blob_info.color = {channel(0), channel(8), channel(16)};
-  }
-
-  // Depth in the blob tree: first from the root blob, then shifted so that the blob containing the reference tip
-  // (the first tip in the input) has depth 0, and finally update the low and high watermarks of depths observed
-  for (const auto& blob : pre_order_traversal(blob_tree)) {
-    info[blob].depth = (blob == blob_tree.root) ? 0 : info[blob_tree.at(blob).parent].depth + 1;
-  }
-
-  auto reference_tip = k_no_node;
-  for (const auto& node : index_order_traversal(tree)) {  // Index order => same order as the input
+// The reference tip is the first tip in the input (and so the first tip in index order)
+static auto first_tip_of(const Phylo_tree& tree) -> Node_index {
+  for (const auto& node : index_order_traversal(tree)) {
     if (tree.at(node).is_tip()) {
-      reference_tip = node;
-      break;
+      return node;
     }
   }
-  CHECK_NE(reference_tip, k_no_node);
-  auto reference_depth = info[blob_tree.node_2_blob[reference_tip]].depth;
+  CHECK(false) << "Tree has no tips";
+  return k_no_node;
+}
 
-  for (const auto& blob : index_order_traversal(blob_tree)) {
-    info[blob].depth -= reference_depth;
-    blob_depth_low_watermark = std::min(blob_depth_low_watermark, info[blob].depth);
-    blob_depth_high_watermark = std::max(blob_depth_high_watermark, info[blob].depth);
+// A blob starts at the earliest time of the nodes and branches behind it.  A child blob starts where its parent's
+// region ends, so it never starts before its parent.
+static auto blob_start_time(const Phylo_tree& tree, const Blob_node& blob) -> double {
+  auto t_lo = std::numeric_limits<double>::max();
+  for (const auto& node : blob.nodes) {
+    t_lo = std::min(t_lo, tree.at(node).t);
+  }
+  for (const auto& branch : blob.branches) {
+    t_lo = std::min(t_lo, tree.at_parent_of(branch).t);
+  }
+  return t_lo;
+}
+
+// Fingerprints are good hashes, so any 3 of their bytes make a good color (keeping away from white)
+static auto blob_color(Blob_fingerprint fingerprint) -> std::array<double, 3> {
+  auto channel = [fingerprint](int shift) {
+    return 0.15 + 0.70 * static_cast<double>((fingerprint >> shift) & 0xFF) / 255.0;
+  };
+  return {channel(0), channel(8), channel(16)};
+}
+
+// Fill in everything in `view` that is derived from its structure, given that the structure (root, parents and
+// children), and the fingerprints, start times and colors of its blobs are already set.  `reference_blob` is the blob
+// containing the reference tip.
+static auto layout_blob_view(Blob_view& view, Blob_index reference_blob, Blob_depth_watermarks& watermarks) -> void {
+  // Depth: first from the root blob, then shifted so that the reference blob has depth 0, and finally update the low
+  // and high watermarks of depths observed
+  for (const auto& blob : pre_order_traversal(view)) {
+    view.at(blob).depth = (blob == view.root) ? 0 : view.at(view.at(blob).parent).depth + 1;
+  }
+
+  auto reference_depth = view.at(reference_blob).depth;
+  for (const auto& blob : index_order_traversal(view)) {
+    view.at(blob).depth -= reference_depth;
+    watermarks.low = std::min(watermarks.low, view.at(blob).depth);
+    watermarks.high = std::max(watermarks.high, view.at(blob).depth);
   }
 
   // Number of descendant blobs, and number of leaf blobs
-  for (const auto& blob : post_order_traversal(blob_tree)) {
-    const auto& children = blob_tree.at(blob).children;
+  view.num_leaf_blobs = 0;
+  for (const auto& blob : post_order_traversal(view)) {
+    const auto& children = view.at(blob).children;
     auto num_descendant_blobs = 0;
     for (const auto& child : children) {
-      num_descendant_blobs += 1 + info[child].num_descendant_blobs;
+      num_descendant_blobs += 1 + view.at(child).num_descendant_blobs;
     }
-    info[blob].num_descendant_blobs = num_descendant_blobs;
+    view.at(blob).num_descendant_blobs = num_descendant_blobs;
     if (children.empty()) {
-      ++blob_view.num_leaf_blobs;
+      ++view.num_leaf_blobs;
     }
   }
 
   // Ladderize: smaller subtrees first.  Break ties using the blob fingerprints (arbitrary but stable across
-  // different blob trees), and, for sibling blobs with equal fingerprints, blob indices (arbitrary, but
-  // deterministic within a blob tree)
-  for (const auto& blob : index_order_traversal(blob_tree)) {
-    std::ranges::sort(blob_tree.at(blob).children, [&](Blob_index a, Blob_index b) {
+  // different trees of blobs), and, for sibling blobs with equal fingerprints, blob indices (arbitrary, but
+  // deterministic within a tree of blobs)
+  for (const auto& blob : index_order_traversal(view)) {
+    std::ranges::sort(view.at(blob).children, [&](Blob_index a, Blob_index b) {
       return
-          std::tuple{info[a].num_descendant_blobs, blob_tree.at(a).fingerprint, a} <
-          std::tuple{info[b].num_descendant_blobs, blob_tree.at(b).fingerprint, b};
+          std::tuple{view.at(a).num_descendant_blobs, view.at(a).fingerprint, a} <
+          std::tuple{view.at(b).num_descendant_blobs, view.at(b).fingerprint, b};
     });
   }
 
   // Vertical positions: leaf blobs are evenly spaced, inner blobs sit at the mean of their children
-  auto next_y = (blob_view.num_leaf_blobs > 1) ? 0.05 : 0.5;
-  for (const auto& blob : post_order_traversal(blob_tree)) {
-    const auto& children = blob_tree.at(blob).children;
+  auto next_y = (view.num_leaf_blobs > 1) ? 0.05 : 0.5;
+  for (const auto& blob : post_order_traversal(view)) {
+    const auto& children = view.at(blob).children;
     if (children.empty()) {
-      info[blob].y = next_y;
-      next_y += blob_leaf_spacing();
+      view.at(blob).y = next_y;
+      next_y += blob_leaf_spacing(view);
     } else {
       auto sum_y = 0.0;
       for (const auto& child : children) {
-        sum_y += info[child].y;
+        sum_y += view.at(child).y;
       }
-      info[blob].y = sum_y / static_cast<double>(std::ssize(children));
+      view.at(blob).y = sum_y / static_cast<double>(std::ssize(children));
     }
   }
 }
 
-// Horizontal position of a blob in the panel
-static auto blob_x(const Blob_render_info& blob_info) -> double {
-  if (blob_x_axis == Blob_x_axis::time) {
-    return x_for(blob_info.t_lo);
+// View of `blob_tree`, which must have been derived from `tree`
+static auto make_blob_view(
+    const Phylo_tree& tree,
+    const Blob_tree& blob_tree,
+    Blob_depth_watermarks& watermarks)
+    -> Blob_view {
+
+  auto view = Blob_view(blob_tree.size());
+  view.root = blob_tree.root;
+  for (const auto& blob : index_order_traversal(blob_tree)) {
+    const auto& b = blob_tree.at(blob);
+    auto& node = view.at(blob);
+    node.parent = b.parent;
+    node.children = b.children;
+    node.fingerprint = b.fingerprint;
+    node.t_lo = blob_start_time(tree, b);
+    node.color = blob_color(b.fingerprint);
+  }
+
+  layout_blob_view(view, blob_tree.node_2_blob[first_tip_of(tree)], watermarks);
+  return view;
+}
+
+// View of `summary_blob_tree`, which was derived with `topology_tree` as its topology tree, which in turn must have
+// been derived from `tree`.  Nothing in the view refers back to any of them.
+static auto make_summary_blob_view(
+    const Phylo_tree& tree,
+    const Blob_tree& topology_tree,
+    const Summary_blob_tree& summary_blob_tree,
+    Blob_depth_watermarks& watermarks)
+    -> Blob_view {
+
+  auto view = Blob_view(summary_blob_tree.size());
+  view.root = summary_blob_tree.root;
+  auto blob_2_summary_blob = absl::flat_hash_map<Blob_index, Summary_blob_index>{};
+  for (const auto& summary_blob : index_order_traversal(summary_blob_tree)) {
+    const auto& sb = summary_blob_tree.at(summary_blob);
+    auto& node = view.at(summary_blob);
+    node.parent = sb.parent;
+    node.children = sb.children;
+    node.fingerprint = summary_blob_tree.fingerprint_of(summary_blob);
+    node.t_lo = blob_start_time(tree, topology_tree.at(sb.blob));
+    node.color = blob_color(node.fingerprint);
+    blob_2_summary_blob[sb.blob] = summary_blob;
+  }
+
+  // The reference blob is the nearest kept blob at or above the one with the reference tip (the root blob is always
+  // kept, so this terminates)
+  auto reference_blob = topology_tree.node_2_blob[first_tip_of(tree)];
+  while (not blob_2_summary_blob.contains(reference_blob)) {
+    reference_blob = topology_tree.at(reference_blob).parent;
+  }
+
+  layout_blob_view(view, blob_2_summary_blob.at(reference_blob), watermarks);
+  return view;
+}
+
+// Refresh the views that the blob tree panels show from the current posterior tree.  If `new_posterior_sample`, the
+// current tree is a new posterior tree (a new MCC snapshot) to be added to the posterior supports.
+static auto refresh_blob_views(bool new_posterior_sample) -> void {
+  if (not show_blob_tree) { return; }
+
+  const auto& tree = ui_run->tree();
+  const auto blob_tree = derive_blob_tree(tree);
+  assert_tree_integrity(blob_tree);
+
+  blob_view = make_blob_view(tree, blob_tree, blob_watermarks);
+
+  if (new_posterior_sample) {
+    blob_support_aggregator.add_blob_tree(blob_tree);
+  }
+
+  // The current blob tree donates the topology.  (There is nothing to summarize before the first posterior tree is
+  // aggregated.)
+  if (blob_support_aggregator.num_blob_trees > 0) {
+    const auto summary_blob_tree = derive_summary_blob_tree(blob_support_aggregator, blob_tree);
+    assert_tree_integrity(summary_blob_tree);
+    summary_blob_view = make_summary_blob_view(tree, blob_tree, summary_blob_tree, summary_blob_watermarks);
   } else {
-    // Depths from the low to the high watermark are equally spaced, with room for one more column at the right
-    return
-        0.05 + 0.90 * (blob_info.depth - blob_depth_low_watermark) /
-        (blob_depth_high_watermark - blob_depth_low_watermark + 1);
+    summary_blob_view = Blob_view{};
   }
 }
 
-static auto render_blob_tree() -> void {
-  if (std::ssize(blob_view.blob_tree) == 0) { return; }
-  const auto& blob_tree = blob_view.blob_tree;
-  const auto& info = blob_view.info;
+// Horizontal position of a blob in a panel
+static auto blob_x(const Blob_view_node& blob, const Blob_depth_watermarks& watermarks) -> double {
+  if (blob_x_axis == Blob_x_axis::time) {
+    return x_for(blob.t_lo);
+  } else {
+    // Depths from the low to the high watermark are equally spaced, with room for one more column at the right
+    return 0.05 + 0.90 * (blob.depth - watermarks.low) / (watermarks.high - watermarks.low + 1);
+  }
+}
+
+static auto render_blob_view(const Blob_view& view, const Blob_depth_watermarks& watermarks) -> void {
+  if (std::ssize(view) == 0) { return; }
 
   // Axis (only meaningful if x is time)
   color_3d(0.0, 0.0, 0.0);  // black lines
@@ -758,22 +856,22 @@ static auto render_blob_tree() -> void {
   }
 
   // Straight lines from each blob to its parent
-  for (const auto& blob : index_order_traversal(blob_tree)) {
-    if (blob == blob_tree.root) { continue; }
+  for (const auto& blob : index_order_traversal(view)) {
+    if (blob == view.root) { continue; }
 
-    const auto& blob_info = info[blob];
-    const auto& parent_info = info[blob_tree.at(blob).parent];
-    draw_line(blob_x(parent_info), parent_info.y, blob_x(blob_info), blob_info.y);
+    const auto& node = view.at(blob);
+    const auto& parent_node = view.at(node.parent);
+    draw_line(blob_x(parent_node, watermarks), parent_node.y, blob_x(node, watermarks), node.y);
   }
 
   // Blobs are filled circles of the same size (shrinking only if leaf blobs are so crowded that they'd overlap),
   // with colors derived from their fingerprints
-  auto leaf_spacing_in_px = blob_leaf_spacing() * std::abs(dy);
+  auto leaf_spacing_in_px = blob_leaf_spacing(view) * std::abs(dy);
   auto radius_in_px = std::clamp(0.45 * leaf_spacing_in_px, 1.5, 4.0);
-  for (const auto& blob : index_order_traversal(blob_tree)) {
-    const auto& blob_info = info[blob];
-    color_3d(blob_info.color[0], blob_info.color[1], blob_info.color[2]);
-    fill_circle(blob_x(blob_info), blob_info.y, radius_in_px);
+  for (const auto& blob : index_order_traversal(view)) {
+    const auto& node = view.at(blob);
+    color_3d(node.color[0], node.color[1], node.color[2]);
+    fill_circle(blob_x(node, watermarks), node.y, radius_in_px);
   }
 }
 
@@ -786,7 +884,10 @@ static auto render_all() -> void {
   draw_text(absl::StrFormat("Step: %d", ui_run->step()).c_str(), 10, 10);
   draw_text(absl::StrFormat("Muts: %d", ui_run->num_muts()).c_str(), 10, 25);
   if (show_blob_tree) {
-    draw_text(absl::StrFormat("Blobs: %d", std::ssize(blob_view.blob_tree)).c_str(), 10, 40);
+    draw_text(absl::StrFormat("Blobs: %d", std::ssize(blob_view)).c_str(), 10, 40);
+    draw_text(absl::StrFormat("Summary blobs: %d (from %d trees)",
+                              std::ssize(summary_blob_view),
+                              blob_support_aggregator.num_blob_trees).c_str(), 10, 55);
   }
 
   // Define coordinates so (0,0) is bottom-left and (1,1) is top-right
@@ -801,20 +902,28 @@ static auto render_all() -> void {
   dx = sdl_w;
   dy = -sdl_h;
 
-  // Panels, left to right: live tree (with the population curve overlaid), MCC tree and (optionally) blob tree
-  auto num_panels = show_blob_tree ? 3 : 2;
+  // Panels, left to right: live tree (with the population curve overlaid), MCC tree and (optionally) blob tree and
+  // summary blob tree
+  auto num_panels = show_blob_tree ? 4 : 2;
+  auto next_panel = 0;
   {
-    auto panel = Panel_scope{0, num_panels};
+    auto panel = Panel_scope{next_panel++, num_panels};
     render_tree();
     render_pop_curve();
   }
   {
-    auto panel = Panel_scope{1, num_panels};
+    auto panel = Panel_scope{next_panel++, num_panels};
     render_mcc();
   }
   if (show_blob_tree) {
-    auto panel = Panel_scope{2, num_panels};
-    render_blob_tree();
+    {
+      auto panel = Panel_scope{next_panel++, num_panels};
+      render_blob_view(blob_view, blob_watermarks);
+    }
+    {
+      auto panel = Panel_scope{next_panel++, num_panels};
+      render_blob_view(summary_blob_view, summary_blob_watermarks);
+    }
   }
 
   SDL_RenderPresent(sdl_renderer);
@@ -860,7 +969,8 @@ static auto print_stats_line() -> void {
   std::cerr << absl::StreamFormat("Step %12d, ", ui_run->step())
             << absl::StreamFormat("%.1f M steps/s, ", steps_per_s / 1e6)
             << absl::StreamFormat("%2d trees in MCC, ", tree_snapshots.size())
-            << absl::StreamFormat("%4d blobs, ", show_blob_tree ? std::ssize(blob_view.blob_tree) : 0)
+            << absl::StreamFormat("%4d blobs, ", show_blob_tree ? std::ssize(blob_view) : 0)
+            << absl::StreamFormat("%4d summary blobs, ", show_blob_tree ? std::ssize(summary_blob_view) : 0)
       //<< absl::StreamFormat("%2d trees in iMCC, ",
       //                           incremental_mcc_tree == nullptr ? 0 : incremental_mcc_tree->num_trees())
             << absl::StreamFormat("%7d steps/refresh, ", steps_per_refresh)
@@ -949,6 +1059,24 @@ static auto print_stats_line() -> void {
 //  incremental_mcc_tree = std::make_unique<Incremental_mcc_tree>(max_tree_snapshots, 5, ui_run->tree().size(), ui_run->prng());
 //}
 
+// The MCC tree and the posterior supports of blobs are built from the same posterior trees (the snapshots), so they
+// are reset together
+static auto clear_tree_snapshots() -> void {
+  tree_snapshots.clear();
+  mcc_tree = {};
+  blob_support_aggregator = Blob_support_aggregator{};
+  summary_blob_view = Blob_view{};
+}
+
+// Accumulate the posterior supports of blobs from scratch from the current snapshots, e.g., to catch up on the
+// snapshots taken while the summary blob tree panel was hidden
+static auto rebuild_blob_support_aggregator() -> void {
+  blob_support_aggregator = Blob_support_aggregator{};
+  for (const auto& snapshot : tree_snapshots) {
+    blob_support_aggregator.add_blob_tree(derive_blob_tree(*snapshot));
+  }
+}
+
 static auto idle_func() -> void {
 
   if (steps_per_refresh <= 0) {
@@ -1008,7 +1136,7 @@ static auto idle_func() -> void {
     //mcc_tree = incremental_mcc_tree->derive_mcc_tree();
   }
 
-  refresh_blob_view();  // Before printing stats, which include the number of blobs
+  refresh_blob_views(true);  // Before printing stats, which include the number of blobs.  The snapshot is a new posterior tree
 
   ui_dirty = true;  // The MCMC has moved on, so the picture is stale
 
@@ -1071,9 +1199,9 @@ auto keyboard_func(char key) -> void {
       t_min_x_axis = std::numeric_limits<double>::max();
       t_max_x_axis = -std::numeric_limits<double>::max();
       rescale_axes();
-      blob_depth_low_watermark = 0;
-      blob_depth_high_watermark = 0;
-      refresh_blob_view();  // Restarts the watermarks of blob depths from the current blob tree
+      blob_watermarks = Blob_depth_watermarks{};
+      summary_blob_watermarks = Blob_depth_watermarks{};
+      refresh_blob_views(false);  // Restarts the watermarks of blob depths from the current blob trees
       std::cerr << "*** AXES RESCALED ***" << std::endl;
       break;
     }
@@ -1092,17 +1220,16 @@ auto keyboard_func(char key) -> void {
       ui_run->tree_modified();
       std::cerr << "*** TREE RANDOMIZED ***" << std::endl;
       ui_run->set_alpha(1.0);  // Force reset of site relative rates, which may be so low as to cause underflows
-      tree_snapshots.clear();
-      mcc_tree = {};
+      clear_tree_snapshots();
       //reset_imcc();
-      refresh_blob_view();
+      refresh_blob_views(false);
       break;
     }
     case 't': {
       randomize_tree_times(ui_run->tree());
       ui_run->tree_modified();
       std::cerr << "*** TREE TIMES RANDOMIZED ***" << std::endl;
-      refresh_blob_view();
+      refresh_blob_views(false);
       break;
     }
     case 'K':
@@ -1237,8 +1364,7 @@ auto keyboard_func(char key) -> void {
       }
       std::cerr << "*** " << steps_per_refresh << " steps per refresh ***" << std::endl;
       if (steps_per_refresh > 0) {
-         tree_snapshots.clear();
-         mcc_tree = {};
+         clear_tree_snapshots();
          //reset_imcc();
       }
       break;
@@ -1340,10 +1466,11 @@ auto keyboard_func(char key) -> void {
     case 'f': {  // In honor of Frank Liu, who did most of the POPLAR work that preceded the blob tree panel
       show_blob_tree = not show_blob_tree;
       if (show_blob_tree) {
-        refresh_blob_view();
-        std::cerr << "*** BLOB TREE PANEL SHOWN ***" << std::endl;
+        rebuild_blob_support_aggregator();  // Catch up with the snapshots taken while the panels were hidden
+        refresh_blob_views(false);
+        std::cerr << "*** BLOB TREE AND SUMMARY BLOB TREE PANELS SHOWN ***" << std::endl;
       } else {
-        std::cerr << "*** BLOB TREE PANEL HIDDEN ***" << std::endl;
+        std::cerr << "*** BLOB TREE AND SUMMARY BLOB TREE PANELS HIDDEN ***" << std::endl;
       }
       break;
     }
@@ -1480,7 +1607,7 @@ auto ui_main_loop(Processed_cmd_line& c) -> int {
     }
   }
 
-  refresh_blob_view();  // Populate the blob tree panel before the first frame
+  refresh_blob_views(false);  // Populate the blob tree panels before the first frame
 
   print_stats_line();
 
