@@ -622,6 +622,7 @@ struct Blob_view_node : public Nary_node {
   int num_descendant_blobs = 0;   // Blobs strictly below this one (used for ladderizing)
   double y = 0.0;                 // Vertical position
   std::array<double, 3> color{};  // Derived from the blob's fingerprint (so equal sequences get equal colors)
+  bool is_pseudoroot = false;     // Pseudoroot of a summary blob tree (stands for several blobs, has no fingerprint)
 };
 
 // A tree of blobs ready to draw.  Blob indices are those of the blob tree (or summary blob tree) that the view was
@@ -630,6 +631,10 @@ struct Blob_view : public Tree<Blob_view_node> {
   using Tree::Tree;
 
   int num_leaf_blobs = 0;
+
+  // Summary blob trees only: the blobs folded into the pseudoroot, and the pseudoroot's (root) support
+  int num_pseudoroot_blobs = 0;
+  double pseudoroot_support = 0.0;
 };
 
 // What the x axis of the blob panels means:
@@ -786,6 +791,8 @@ static auto make_summary_blob_view(
 
   auto view = Blob_view(summary_blob_tree.size());
   view.root = summary_blob_tree.root;
+  view.num_pseudoroot_blobs = std::ssize(summary_blob_tree.pseudoroot_blobs);
+  view.pseudoroot_support = summary_blob_tree.posterior_support_of(summary_blob_tree.root);
   auto blob_2_summary_blob = absl::flat_hash_map<Blob_index, Summary_blob_index>{};
   for (const auto& summary_blob : index_order_traversal(summary_blob_tree)) {
     const auto& sb = summary_blob_tree.at(summary_blob);
@@ -793,13 +800,25 @@ static auto make_summary_blob_view(
     node.parent = sb.parent;
     node.children = sb.children;
     node.fingerprint = summary_blob_tree.fingerprint_of(summary_blob);
-    node.t_lo = blob_start_time(tree, topology_tree.at(sb.blob));
-    node.color = blob_color(node.fingerprint);
-    blob_2_summary_blob[sb.blob] = summary_blob;
+    if (summary_blob == summary_blob_tree.root) {
+      // The pseudoroot stands for all of the pseudoroot blobs: it starts when the earliest one does, and is drawn in
+      // black, since it has no fingerprint
+      node.is_pseudoroot = true;
+      node.t_lo = std::numeric_limits<double>::max();
+      for (const auto& blob : summary_blob_tree.pseudoroot_blobs) {
+        node.t_lo = std::min(node.t_lo, blob_start_time(tree, topology_tree.at(blob)));
+        blob_2_summary_blob[blob] = summary_blob;
+      }
+      node.color = {0.0, 0.0, 0.0};
+    } else {
+      node.t_lo = blob_start_time(tree, topology_tree.at(sb.blob));
+      node.color = blob_color(node.fingerprint);
+      blob_2_summary_blob[sb.blob] = summary_blob;
+    }
   }
 
-  // The reference blob is the nearest kept blob at or above the one with the reference tip (the root blob is always
-  // kept, so this terminates)
+  // The reference blob is the nearest kept blob at or above the one with the reference tip, where all the pseudoroot
+  // blobs count as the pseudoroot (the donor's root blob is a pseudoroot blob, so this terminates)
   auto reference_blob = topology_tree.node_2_blob[first_tip_of(tree)];
   while (not blob_2_summary_blob.contains(reference_blob)) {
     reference_blob = topology_tree.at(reference_blob).parent;
@@ -871,7 +890,7 @@ static auto render_blob_view(const Blob_view& view, const Blob_depth_watermarks&
   for (const auto& blob : index_order_traversal(view)) {
     const auto& node = view.at(blob);
     color_3d(node.color[0], node.color[1], node.color[2]);
-    fill_circle(blob_x(node, watermarks), node.y, radius_in_px);
+    fill_circle(blob_x(node, watermarks), node.y, node.is_pseudoroot ? 1.8 * radius_in_px : radius_in_px);
   }
 }
 
@@ -888,6 +907,11 @@ static auto render_all() -> void {
     draw_text(absl::StrFormat("Summary blobs: %d (from %d trees)",
                               std::ssize(summary_blob_view),
                               blob_support_aggregator.num_blob_trees).c_str(), 10, 55);
+    if (std::ssize(summary_blob_view) > 0) {
+      draw_text(absl::StrFormat("Pseudoroot: %d blobs (root support %.1f%%)",
+                                summary_blob_view.num_pseudoroot_blobs,
+                                100.0 * summary_blob_view.pseudoroot_support).c_str(), 10, 70);
+    }
   }
 
   // Define coordinates so (0,0) is bottom-left and (1,1) is top-right
