@@ -624,6 +624,51 @@ auto calc_blob_fingerprint(
   return result;
 }
 
+auto query_blob_set_sequence(
+    const Blob_tree& blob_tree,
+    std::span<const Blob_index> blobs,
+    const Real_sequence& ref_sequence)
+    -> Blob_set_sequence {
+
+  CHECK(not blobs.empty());
+
+  // Each blob's states at the sites where it differs from the reference sequence
+  auto blob_sequences = std::vector<Blob_sequence>{};
+  auto blob_states = std::vector<Site_map<Seq_letter>>{};
+  auto union_states = Site_map<Seq_letter>{};  // Over all blobs, at every site touched by some blob
+  for (const auto& blob : blobs) {
+    const auto& blob_sequence = blob_sequences.emplace_back(query_blob_sequence(blob_tree, blob));
+    auto& states = blob_states.emplace_back();
+    for (const auto& [site, from_state, to_state] : blob_sequence.mutations) {
+      states[site] = to_seq_letter(to_state);
+      union_states[site] = Seq_letters::none;
+    }
+    for (const auto& [site, state1, state2] : blob_sequence.ambiguities) {
+      states[site] = to_seq_letter(state1) | to_seq_letter(state2);
+      union_states[site] = Seq_letters::none;
+    }
+  }
+
+  // Union of the blobs' states at every touched site (a blob that doesn't touch a site has the reference state there)
+  for (const auto& states : blob_states) {
+    for (auto& [site, union_state] : union_states) {
+      auto it = states.find(site);
+      union_state |= (it != states.end()) ? it->second : to_seq_letter(ref_sequence.at(site));
+    }
+  }
+
+  auto result = Blob_set_sequence{};
+  result.missing_sites = blob_sequences.front().missing_sites;  // The same for every blob
+  for (const auto& [site, union_state] : union_states) {
+    auto ref_state = ref_sequence.at(site);
+    if (union_state != to_seq_letter(ref_state)) {
+      result.sites.push_back({site, ref_state, union_state});
+    }
+  }
+  std::ranges::sort(result.sites, {}, &Blob_set_sequence_site::site);  // Hash map order is arbitrary
+  return result;
+}
+
 auto Blob_support_aggregator::add_blob_tree(const Blob_tree& blob_tree) -> void {
   // Gather the fingerprints of all blobs and deduplicate them, so each blob tree counts at most once per fingerprint
   auto fingerprints = std::vector<Blob_fingerprint>{};
@@ -638,6 +683,9 @@ auto Blob_support_aggregator::add_blob_tree(const Blob_tree& blob_tree) -> void 
   for (auto fingerprint : fingerprints) {
     ++blob_tree_counts[fingerprint];
   }
+  if (std::ssize(blob_tree) > 0) {
+    ++root_blob_counts[blob_tree.at_root().fingerprint];
+  }
 }
 
 auto Blob_support_aggregator::posterior_support_of(Blob_fingerprint fingerprint) const -> double {
@@ -647,65 +695,150 @@ auto Blob_support_aggregator::posterior_support_of(Blob_fingerprint fingerprint)
   return static_cast<double>(it->second) / num_blob_trees;
 }
 
+auto Blob_support_aggregator::posterior_root_support_of(Blob_fingerprint fingerprint) const -> double {
+  CHECK_GT(num_blob_trees, 0);
+  auto it = root_blob_counts.find(fingerprint);
+  if (it == root_blob_counts.end()) { return 0.0; }
+  return static_cast<double>(it->second) / num_blob_trees;
+}
+
+auto Blob_support_aggregator::rooty_blob_fingerprints(double root_support_threshold) const
+    -> std::vector<Blob_fingerprint> {
+
+  CHECK_GT(num_blob_trees, 0);
+  CHECK_GE(root_support_threshold, 0.0);
+  CHECK_LE(root_support_threshold, 1.0);
+
+  auto result = std::vector<Blob_fingerprint>{};
+  if (root_support_threshold == 0.0) { return result; }
+
+  // Decreasing order of root count, ties broken by increasing fingerprint
+  auto counts = std::vector<std::pair<Blob_fingerprint, int>>(root_blob_counts.begin(), root_blob_counts.end());
+  std::ranges::sort(counts, [](const auto& a, const auto& b) {
+    return a.second != b.second ? a.second > b.second : a.first < b.first;
+  });
+
+  // Shortest prefix that reaches the threshold (integer counts, a single division, so `>=` is exact)
+  auto cumulative_count = 0;
+  for (const auto& [fingerprint, count] : counts) {
+    result.push_back(fingerprint);
+    cumulative_count += count;
+    if (static_cast<double>(cumulative_count) / num_blob_trees >= root_support_threshold) { break; }
+  }
+  return result;
+}
+
 auto Summary_blob_tree::fingerprint_of(Summary_blob_index summary_blob) const -> Blob_fingerprint {
   CHECK(topology_tree != nullptr);
+  if (at(summary_blob).blob == k_no_blob) { return k_empty_blob_fingerprint; }  // Pseudoroot
   return topology_tree->at(at(summary_blob).blob).fingerprint;
 }
 
 auto Summary_blob_tree::posterior_support_of(Summary_blob_index summary_blob) const -> double {
   CHECK(support_aggregator != nullptr);
+  if (at(summary_blob).blob == k_no_blob) {
+    // Pseudoroot: fraction of blob trees whose root blob is one of the pseudoroot blobs.  (Sum integer counts over the
+    // distinct fingerprints and divide once.)
+    CHECK_GT(support_aggregator->num_blob_trees, 0);
+    auto fingerprints = std::vector<Blob_fingerprint>{};
+    for (const auto& blob : pseudoroot_blobs) {
+      fingerprints.push_back(topology_tree->at(blob).fingerprint);
+    }
+    std::ranges::sort(fingerprints);
+    fingerprints.erase(std::ranges::unique(fingerprints).begin(), fingerprints.end());
+    auto total_count = 0;
+    for (const auto& fingerprint : fingerprints) {
+      auto it = support_aggregator->root_blob_counts.find(fingerprint);
+      if (it != support_aggregator->root_blob_counts.end()) { total_count += it->second; }
+    }
+    return static_cast<double>(total_count) / support_aggregator->num_blob_trees;
+  }
   return support_aggregator->posterior_support_of(fingerprint_of(summary_blob));
 }
 
 auto derive_summary_blob_tree(
     const Blob_support_aggregator& support_aggregator,
     const Blob_tree& topology_tree,
-    double posterior_support_threshold)
+    double posterior_support_threshold,
+    double root_support_threshold)
     -> Summary_blob_tree {
 
   CHECK_GT(support_aggregator.num_blob_trees, 0);
   CHECK_GE(posterior_support_threshold, 0.0);
   CHECK_LE(posterior_support_threshold, 1.0);
+  CHECK_GE(root_support_threshold, 0.0);
+  CHECK_LE(root_support_threshold, 1.0);
 
   auto summary_blob_tree = Summary_blob_tree{};
   summary_blob_tree.topology_tree = &topology_tree;
   summary_blob_tree.support_aggregator = &support_aggregator;
   summary_blob_tree.posterior_support_threshold = posterior_support_threshold;
+  summary_blob_tree.root_support_threshold = root_support_threshold;
   if (std::ssize(topology_tree) == 0) { return summary_blob_tree; }
 
-  // Fingerprints of the blobs kept so far
+  // Fingerprints of the blobs kept so far (the pseudoroot blobs count as kept)
   auto taken_fingerprints = absl::flat_hash_set<Blob_fingerprint>{};
 
-  // The root blob is always kept.  Any other blob is kept if its fingerprint has enough support and is not taken yet.
+  // Find the blobs of the minimal spanning tree (MST) of the donor's root blob and the first blob in pre-order with
+  // each rooty fingerprint (if the topology tree has any).  The top of the MST is the donor's root blob, so a blob is
+  // in the MST if it is the root blob or one of the rooty blobs, or an ancestor of a rooty blob.  In a single pass in
+  // pre-order, for each rooty blob, mark its ancestors up to (and excluding) the first one that is already marked.
+  auto in_mst = Blob_vector<bool>(std::ssize(topology_tree), false);
+  auto add_to_mst = [&](Blob_index blob) {
+    in_mst[blob] = true;
+    taken_fingerprints.insert(topology_tree.at(blob).fingerprint);
+  };
+  add_to_mst(topology_tree.root);
+  auto unseen_rooty_fingerprints = absl::flat_hash_set<Blob_fingerprint>{};
+  for (const auto& fingerprint : support_aggregator.rooty_blob_fingerprints(root_support_threshold)) {
+    unseen_rooty_fingerprints.insert(fingerprint);
+  }
+  for (const auto& blob : pre_order_traversal(topology_tree)) {
+    if (unseen_rooty_fingerprints.erase(topology_tree.at(blob).fingerprint) == 1) {  // Erase to only pick the first one
+      for (auto b = blob; not in_mst[b]; b = topology_tree.at(b).parent) {
+        add_to_mst(b);
+      }
+    }
+  }
+
+  // The pseudoroot is the root of the summary tree, and it stands for all the blobs in the MST (listed in pre-order,
+  // below)
+  auto pseudoroot = summary_blob_tree.add_node();
+  summary_blob_tree.at(pseudoroot).blob = k_no_blob;
+  summary_blob_tree.at(pseudoroot).parent = k_no_node;
+  summary_blob_tree.root = pseudoroot;
+
+  // Blobs in the MST are not kept individually (they're in the pseudoroot).  Any other blob is kept if its fingerprint
+  // has enough support and is not taken yet.
   auto is_kept = [&](Blob_index blob) {
+    if (in_mst[blob]) { return false; }
     const auto fingerprint = topology_tree.at(blob).fingerprint;
-    if (blob == topology_tree.root) { return true; }
     return support_aggregator.posterior_support_of(fingerprint) >= posterior_support_threshold
-        and not taken_fingerprints.contains(fingerprint);
+        && not taken_fingerprints.contains(fingerprint);
   };
 
-  // `cur_summary_blob` is the nearest kept ancestor-or-self of the blob being visited (`k_no_node` before the root)
-  auto cur_summary_blob = Summary_blob_index{k_no_node};
+  // `cur_summary_blob` is the nearest kept ancestor-or-self of the blob being visited, or the pseudoroot if there is no
+  // kept ancestor (in particular, while visiting blobs in the MST)
+  auto cur_summary_blob = pseudoroot;
   for (const auto& [blob, children_so_far] : traversal(topology_tree)) {
     if (children_so_far == 0) {
       // Entering `blob`
-      if (is_kept(blob)) {
+      if (in_mst[blob]) {
+        summary_blob_tree.pseudoroot_blobs.push_back(blob);  // Pre-order
+      } else if (is_kept(blob)) {
         auto summary_blob = summary_blob_tree.add_node();
         summary_blob_tree.at(summary_blob).blob = blob;
         summary_blob_tree.at(summary_blob).parent = cur_summary_blob;
-        if (cur_summary_blob == k_no_node) {
-          summary_blob_tree.root = summary_blob;
-        } else {
-          summary_blob_tree.at(cur_summary_blob).children.push_back(summary_blob);
-        }
+        summary_blob_tree.at(cur_summary_blob).children.push_back(summary_blob);
         taken_fingerprints.insert(topology_tree.at(blob).fingerprint);
         cur_summary_blob = summary_blob;
       }
     }
     if (children_so_far == std::ssize(topology_tree.at(blob).children)) {
       // Leaving `blob`: if it was kept, `cur_summary_blob` is its summary node, so go back up to its parent.  (Every
-      // summary node records a distinct blob, so this test is unambiguous.)
-      if (cur_summary_blob != k_no_node and summary_blob_tree.at(cur_summary_blob).blob == blob) {
+      // summary node records a distinct blob, except the pseudoroot, whose blob is `k_no_blob`, so this test is
+      // unambiguous.)
+      if (summary_blob_tree.at(cur_summary_blob).blob == blob) {
         cur_summary_blob = summary_blob_tree.at(cur_summary_blob).parent;
       }
     }

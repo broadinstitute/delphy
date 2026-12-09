@@ -1248,6 +1248,164 @@ static auto fingerprints_of(const Blob_tree& blob_tree) -> std::vector<Blob_fing
   return result;
 }
 
+class Poplar_root_test : public testing::Test {
+ protected:
+  //
+  // The same unrooted tree, rooted in 3 different places.  One site, 5 tips: t1 and t2 are A, t3 is C, t4 and t5 are G:
+  //
+  //   t1 (A) --+                       +-- t4 (G)
+  //            |                       |
+  //            n1 ---A0C--- n2 ---C0G--- n3
+  //            |            |          |
+  //   t2 (A) --+      t3 (C)-+          +-- t5 (G)
+  //
+  // The mutations are the same whichever way the tree is rooted, and so is the chain of blobs, with the same
+  // fingerprints (the blob chain is the unrooted tree's, in all the rootings):
+  //
+  //   B_A{n1, t1, t2} -- B_AC{branch n1-n2} -- B_C{n2, t3} -- B_CG{branch n2-n3} -- B_G{n3, t4, t5}
+  //   fingerprints: {A}, {A,C}, {C}, {C,G}, {G}
+  //
+  // The root blob is the one that contains the root: a root on the branch n1-n2 is in the middle of the A0C mutation's
+  // extent, so the root blob is B_AC; a root on the branch n2-t3 is in B_C; and a root on the branch n2-n3 is in B_CG.
+  // So the root blob can be any of three consecutive blobs of the chain, as the root oscillates in the posterior.  In
+  // every rooting, the reference sequence is the root's sequence (A, C and G, respectively).
+  //
+  static constexpr Node_index r = 0;
+  static constexpr Node_index n1 = 1;
+  static constexpr Node_index n2 = 2;
+  static constexpr Node_index n3 = 3;
+  static constexpr Node_index t1 = 4;
+  static constexpr Node_index t2 = 5;
+  static constexpr Node_index t3 = 6;
+  static constexpr Node_index t4 = 7;
+  static constexpr Node_index t5 = 8;
+
+  static auto set_inner(
+      Phylo_tree& tree, Node_index n, Node_index parent, std::initializer_list<Node_index> child_list, double t)
+      -> void {
+    CHECK_EQ(std::ssize(child_list), 2);
+    tree.at(n).parent = parent;
+    tree.at(n).children = {*child_list.begin(), *(child_list.begin() + 1)};
+    tree.at(n).t_min = -std::numeric_limits<float>::max();
+    tree.at(n).t_max = +std::numeric_limits<float>::max();
+    tree.at(n).t = t;
+  }
+
+  static auto set_tip(Phylo_tree& tree, Node_index n, Node_index parent, double t) -> void {
+    tree.at(n).parent = parent;
+    tree.at(n).children = {};
+    tree.at(n).t = tree.at(n).t_min = tree.at(n).t_max = t;
+  }
+
+  // Root on the branch n1-n2 (root state A): the root blob is B_AC, with children B_A and B_C -> B_CG -> B_G
+  static auto rooted_in_AC() -> Phylo_tree {
+    auto tree = Phylo_tree{9};
+    tree.root = r;
+    tree.ref_sequence = Real_sequence{rA};
+    set_inner(tree, r, k_no_node, {n1, n2}, 0.0);
+    set_inner(tree, n1, r, {t1, t2}, 1.0);
+    set_inner(tree, n2, r, {t3, n3}, 1.0);
+    tree.at(n2).mutations = {Mutation{rA, 0, rC, 0.5}};
+    set_inner(tree, n3, n2, {t4, t5}, 2.0);
+    tree.at(n3).mutations = {Mutation{rC, 0, rG, 1.5}};
+    for (auto [t, parent] : {std::pair{t1, n1}, {t2, n1}, {t3, n2}, {t4, n3}, {t5, n3}}) { set_tip(tree, t, parent, 3.0); }
+    assert_phylo_tree_integrity(tree);
+    return tree;
+  }
+
+  // Root on the branch n2-t3 (root state C): the root blob is B_C, with children B_AC -> B_A and B_CG -> B_G
+  static auto rooted_in_C() -> Phylo_tree {
+    auto tree = Phylo_tree{9};
+    tree.root = r;
+    tree.ref_sequence = Real_sequence{rC};
+    set_inner(tree, r, k_no_node, {t3, n2}, 0.0);
+    set_inner(tree, n2, r, {n1, n3}, 1.0);
+    set_inner(tree, n1, n2, {t1, t2}, 2.0);
+    tree.at(n1).mutations = {Mutation{rC, 0, rA, 1.5}};
+    set_inner(tree, n3, n2, {t4, t5}, 2.0);
+    tree.at(n3).mutations = {Mutation{rC, 0, rG, 1.5}};
+    for (auto [t, parent] : {std::pair{t1, n1}, {t2, n1}, {t3, r}, {t4, n3}, {t5, n3}}) { set_tip(tree, t, parent, 3.0); }
+    assert_phylo_tree_integrity(tree);
+    return tree;
+  }
+
+  // Root on the branch n2-n3 (root state G): the root blob is B_CG, with children B_G and B_C -> B_AC -> B_A
+  static auto rooted_in_CG() -> Phylo_tree {
+    auto tree = Phylo_tree{9};
+    tree.root = r;
+    tree.ref_sequence = Real_sequence{rG};
+    set_inner(tree, r, k_no_node, {n3, n2}, 0.0);
+    set_inner(tree, n3, r, {t4, t5}, 1.0);
+    set_inner(tree, n2, r, {t3, n1}, 1.0);
+    tree.at(n2).mutations = {Mutation{rG, 0, rC, 0.5}};
+    set_inner(tree, n1, n2, {t1, t2}, 2.0);
+    tree.at(n1).mutations = {Mutation{rC, 0, rA, 1.5}};
+    for (auto [t, parent] : {std::pair{t1, n1}, {t2, n1}, {t3, n2}, {t4, n3}, {t5, n3}}) { set_tip(tree, t, parent, 3.0); }
+    assert_phylo_tree_integrity(tree);
+    return tree;
+  }
+
+  // The blobs of the chain in a blob tree derived from any of the rootings
+  struct Chain {
+    Blob_index a, ac, c, cg, g;
+  };
+  static auto chain_of(const Blob_tree& blob_tree) -> Chain {
+    return {
+        blob_tree.node_2_blob[n1],
+        blob_tree.branch_2_blob[n1],
+        blob_tree.node_2_blob[n2],
+        blob_tree.branch_2_blob[n3],
+        blob_tree.node_2_blob[n3]};
+  }
+
+  // Aggregator with the given blob trees
+  static auto aggregate(std::initializer_list<const Blob_tree*> blob_trees) -> Blob_support_aggregator {
+    auto result = Blob_support_aggregator{};
+    for (const auto* blob_tree : blob_trees) { result.add_blob_tree(*blob_tree); }
+    return result;
+  }
+};
+
+TEST_F(Poplar_root_test, blob_trees_of_all_rootings) {
+  // Preconditions for the root folding tests below: the same chain of 5 blobs, rooted in 3 different places
+  auto tree_AC = derive_blob_tree(rooted_in_AC());
+  auto tree_C = derive_blob_tree(rooted_in_C());
+  auto tree_CG = derive_blob_tree(rooted_in_CG());
+
+  for (const auto* blob_tree : {&tree_AC, &tree_C, &tree_CG}) {
+    assert_tree_integrity(*blob_tree);
+    ASSERT_THAT(std::ssize(*blob_tree), testing::Eq(5));
+    auto [a, ac, c, cg, g] = chain_of(*blob_tree);
+    EXPECT_THAT(blob_tree->at(a).fingerprint,  testing::Eq(seq_fingerprint({   sA  })));
+    EXPECT_THAT(blob_tree->at(ac).fingerprint, testing::Eq(seq_fingerprint({sA | sC})));
+    EXPECT_THAT(blob_tree->at(c).fingerprint,  testing::Eq(seq_fingerprint({   sC  })));
+    EXPECT_THAT(blob_tree->at(cg).fingerprint, testing::Eq(seq_fingerprint({sC | sG})));
+    EXPECT_THAT(blob_tree->at(g).fingerprint,  testing::Eq(seq_fingerprint({   sG  })));
+  }
+
+  {
+    auto [a, ac, c, cg, g] = chain_of(tree_AC);
+    EXPECT_THAT(tree_AC.root, testing::Eq(ac));
+    EXPECT_THAT(tree_AC.at(ac).children, testing::ElementsAre(a, c));
+    EXPECT_THAT(tree_AC.at(c).children, testing::ElementsAre(cg));
+    EXPECT_THAT(tree_AC.at(cg).children, testing::ElementsAre(g));
+  }
+  {
+    auto [a, ac, c, cg, g] = chain_of(tree_C);
+    EXPECT_THAT(tree_C.root, testing::Eq(c));
+    EXPECT_THAT(tree_C.at(c).children, testing::ElementsAre(ac, cg));
+    EXPECT_THAT(tree_C.at(ac).children, testing::ElementsAre(a));
+    EXPECT_THAT(tree_C.at(cg).children, testing::ElementsAre(g));
+  }
+  {
+    auto [a, ac, c, cg, g] = chain_of(tree_CG);
+    EXPECT_THAT(tree_CG.root, testing::Eq(cg));
+    EXPECT_THAT(tree_CG.at(cg).children, testing::ElementsAre(g, c));
+    EXPECT_THAT(tree_CG.at(c).children, testing::ElementsAre(ac));
+    EXPECT_THAT(tree_CG.at(ac).children, testing::ElementsAre(a));
+  }
+}
+
 TEST_F(Poplar_reversal_test, blob_tree_has_repeated_fingerprints) {
   // Preconditions for the aggregator tests below: B_root{r, p, q, d1} -> B1{branch x} -> B2{x, d2} -> B3{branch y}
   // -> B4{y, t1, t2}, where the root blob and B4 have the same fingerprint, and so do B1 and B3
@@ -1475,16 +1633,50 @@ static auto expect_summary_blob_tree_invariants(const Summary_blob_tree& summary
   // Note that the indices of the summary blobs are deliberately not tested (neither which index the root has, nor
   // whether they follow a pre-order traversal): they are incidental to the implementation.
 
-  // Single root, which is the root of the topology tree
+  // Single root, which is the pseudoroot (the only node without a blob)
   ASSERT_THAT(std::ssize(summary), testing::Gt(0));
-  EXPECT_THAT(summary.at(summary.root).blob, testing::Eq(topology.root));
+  EXPECT_THAT(summary.at(summary.root).blob, testing::Eq(k_no_blob));
+  EXPECT_THAT(summary.fingerprint_of(summary.root), testing::Eq(k_empty_blob_fingerprint));
 
-  // Every node records a distinct blob of the topology tree, and the fingerprints are distinct too
+  // The pseudoroot blobs are a connected subtree of the topology tree containing its root and listed in pre-order, and
+  // the pseudoroot's support is the total root support of their distinct fingerprints
+  ASSERT_THAT(summary.pseudoroot_blobs, testing::Not(testing::IsEmpty()));
+  EXPECT_THAT(summary.pseudoroot_blobs.front(), testing::Eq(topology.root));
+  auto pseudoroot_blobs = absl::flat_hash_set<Blob_index>{};
+  auto pseudoroot_fingerprints = absl::flat_hash_set<Blob_fingerprint>{};
+  for (const auto& blob : summary.pseudoroot_blobs) {
+    ASSERT_THAT(blob, testing::AllOf(testing::Ge(0), testing::Lt(std::ssize(topology))));
+    EXPECT_THAT(pseudoroot_blobs.insert(blob).second, testing::IsTrue()) << "Repeated pseudoroot blob " << blob;
+    if (blob != topology.root) {
+      EXPECT_THAT(pseudoroot_blobs.contains(topology.at(blob).parent), testing::IsTrue()) << "Blob " << blob;
+    }
+    pseudoroot_fingerprints.insert(topology.at(blob).fingerprint);
+  }
+  auto expected_pseudoroot_support = 0.0;
+  for (const auto& fingerprint : pseudoroot_fingerprints) {
+    expected_pseudoroot_support += aggregator.posterior_root_support_of(fingerprint);
+  }
+  EXPECT_THAT(summary.posterior_support_of(summary.root), testing::DoubleNear(expected_pseudoroot_support, 1e-12));
+
+  // Position of every blob in a pre-order traversal of the topology tree, to check that children come in that order
+  auto pre_order_position = Blob_vector<int>(std::ssize(topology), -1);
+  auto position = 0;
+  for (const auto& blob : pre_order_traversal(topology)) { pre_order_position[blob] = position++; }
+  auto previous_pseudoroot_position = -1;
+  for (const auto& blob : summary.pseudoroot_blobs) {
+    EXPECT_THAT(pre_order_position[blob], testing::Gt(previous_pseudoroot_position)) << "Blob " << blob;
+    previous_pseudoroot_position = pre_order_position[blob];
+  }
+
+  // Every other node records a distinct blob of the topology tree outside the pseudoroot blobs, and the fingerprints
+  // are distinct too, also from those of the pseudoroot blobs
   auto kept_blobs = absl::flat_hash_set<Blob_index>{};
-  auto fingerprints = absl::flat_hash_set<Blob_fingerprint>{};
+  auto fingerprints = pseudoroot_fingerprints;
   for (const auto& s : index_order_traversal(summary)) {
+    if (s == summary.root) { continue; }
     auto blob = summary.at(s).blob;
     ASSERT_THAT(blob, testing::AllOf(testing::Ge(0), testing::Lt(std::ssize(topology))));
+    EXPECT_THAT(pseudoroot_blobs.contains(blob), testing::IsFalse()) << "Pseudoroot blob " << blob << " also kept";
     EXPECT_THAT(kept_blobs.insert(blob).second, testing::IsTrue()) << "Repeated blob " << blob;
     EXPECT_THAT(fingerprints.insert(summary.fingerprint_of(s)).second, testing::IsTrue()) << "Repeated fingerprint";
 
@@ -1494,35 +1686,50 @@ static auto expect_summary_blob_tree_invariants(const Summary_blob_tree& summary
         summary.posterior_support_of(s),
         testing::DoubleEq(aggregator.posterior_support_of(topology.at(blob).fingerprint)));
 
-    // Everything but the root has enough support
-    if (s != summary.root) {
-      EXPECT_THAT(summary.posterior_support_of(s), testing::Ge(summary.posterior_support_threshold));
-    }
+    // Everything but the pseudoroot has enough support
+    EXPECT_THAT(summary.posterior_support_of(s), testing::Ge(summary.posterior_support_threshold));
   }
 
   // NOTE: This doesn't test that the "compacted" blobs have below-threshold support
-  // Every summary blob's parent is its nearest kept ancestor in the topology tree
+  // Every summary blob's parent is its nearest kept ancestor in the topology tree, or the pseudoroot if there is none
+  // outside the pseudoroot blobs
   for (const auto& s : index_order_traversal(summary)) {
     if (s == summary.root) { continue; }
     auto ancestor = topology.at(summary.at(s).blob).parent;
-    while (ancestor != k_no_blob and not kept_blobs.contains(ancestor)) {
+    while (not kept_blobs.contains(ancestor) && not pseudoroot_blobs.contains(ancestor)) {
       ancestor = topology.at(ancestor).parent;
     }
-    EXPECT_THAT(summary.at(summary.at(s).parent).blob, testing::Eq(ancestor));
+    auto parent = summary.at(s).parent;
+    if (pseudoroot_blobs.contains(ancestor)) {
+      EXPECT_THAT(parent, testing::Eq(summary.root));
+    } else {
+      EXPECT_THAT(summary.at(parent).blob, testing::Eq(ancestor));
+    }
+  }
+
+  // Children come in pre-order of the topology tree
+  for (const auto& s : index_order_traversal(summary)) {
+    auto previous_position = -1;
+    for (const auto& child : summary.at(s).children) {
+      EXPECT_THAT(pre_order_position[summary.at(child).blob], testing::Gt(previous_position));
+      previous_position = pre_order_position[summary.at(child).blob];
+    }
   }
 }
 
-// Summary tree in which every blob of the topology tree is kept
+// Summary tree in which every blob of the topology tree is kept, and the pseudoroot just stands for its root blob
 static auto expect_summary_mirrors_topology(const Summary_blob_tree& summary) -> void {
   expect_summary_blob_tree_invariants(summary);
   const auto& topology = *summary.topology_tree;
+  EXPECT_THAT(summary.pseudoroot_blobs, testing::ElementsAre(topology.root));
   ASSERT_THAT(std::ssize(summary), testing::Eq(std::ssize(topology)));
   for (const auto& s : index_order_traversal(summary)) {
     auto child_blobs = std::vector<Blob_index>{};
     for (const auto& child : summary.at(s).children) {
       child_blobs.push_back(summary.at(child).blob);
     }
-    EXPECT_THAT(child_blobs, testing::ElementsAreArray(topology.at(summary.at(s).blob).children));
+    auto blob = (s == summary.root) ? topology.root : summary.at(s).blob;
+    EXPECT_THAT(child_blobs, testing::ElementsAreArray(topology.at(blob).children));
   }
 }
 
@@ -1533,8 +1740,12 @@ TEST_F(Poplar_test2, summary_of_one_blob_tree_is_the_blob_tree) {
 
   auto summary = derive_summary_blob_tree(aggregator, blob_tree);
 
-  EXPECT_THAT(summary.posterior_support_threshold, testing::DoubleEq(k_default_summary_blob_support_threshold));
+  EXPECT_THAT(summary.posterior_support_threshold, testing::DoubleEq(0.99));
+  EXPECT_THAT(summary.root_support_threshold, testing::DoubleEq(0.95));
   expect_summary_mirrors_topology(summary);
+
+  // The root blob was the root blob of every blob tree (all 1 of them)
+  EXPECT_THAT(summary.posterior_support_of(summary.root), testing::DoubleEq(1.0));
 }
 
 TEST_F(Poplar_test2, summary_of_identical_blob_trees_is_the_blob_tree) {
@@ -1579,11 +1790,16 @@ TEST_F(Poplar_test2, summary_compacts_low_support_blobs) {
   auto summary = derive_summary_blob_tree(aggregator, variant_blob_tree);
   expect_summary_blob_tree_invariants(summary);
 
+  // The only rooty fingerprint is the original tree's root blob, which the variant doesn't have, so the pseudoroot only
+  // stands for the variant's root blob (which was never a root blob in the aggregator)
+  EXPECT_THAT(summary.pseudoroot_blobs, testing::ElementsAre(b_r));
+  EXPECT_THAT(summary.posterior_support_of(summary.root), testing::DoubleEq(0.0));
+
   // The low-support interior blob x (and the low-support blob x-a below it, so a run of two consecutive low-support
   // blobs above a) are compacted away.  Its high-support descendants a and b become siblings of y, in the same order
-  // as in the topology tree.
-  EXPECT_THAT(summary_blobs(summary), testing::ElementsAre(b_r, b_a, b_b, b_y, b_yc, b_c));
-  EXPECT_THAT(summary_parent_blobs(summary), testing::ElementsAre(k_no_blob, b_r, b_r, b_r, b_y, b_yc));
+  // as in the topology tree (all of them children of the pseudoroot, which has no blob).
+  EXPECT_THAT(summary_blobs(summary), testing::ElementsAre(k_no_blob, b_a, b_b, b_y, b_yc, b_c));
+  EXPECT_THAT(summary_parent_blobs(summary), testing::ElementsAre(k_no_blob, k_no_blob, k_no_blob, k_no_blob, b_y, b_yc));
   auto root_child_blobs = std::vector<Blob_index>{};
   for (const auto& child : summary.at(summary.root).children) {
     root_child_blobs.push_back(summary.at(child).blob);
@@ -1591,7 +1807,7 @@ TEST_F(Poplar_test2, summary_compacts_low_support_blobs) {
   EXPECT_THAT(root_child_blobs, testing::ElementsAre(b_a, b_b, b_y));
 }
 
-TEST_F(Poplar_test2, summary_root_is_kept_even_if_its_support_is_low) {
+TEST_F(Poplar_test2, summary_pseudoroot_stands_for_the_donors_root_blob_even_if_it_is_not_rooty) {
   auto blob_tree = derive_blob_tree(tree);
   auto variant_blob_tree = derive_blob_tree(variant_with_back_mutation_on_x());
   auto aggregator = Blob_support_aggregator{};
@@ -1599,14 +1815,21 @@ TEST_F(Poplar_test2, summary_root_is_kept_even_if_its_support_is_low) {
   aggregator.add_blob_tree(blob_tree);
   aggregator.add_blob_tree(variant_blob_tree);
 
-  auto summary = derive_summary_blob_tree(aggregator, variant_blob_tree);
+  // The variant's root blob is the root blob of only 1 of 3 blob trees, so it is not rooty (the original tree's is)
+  EXPECT_THAT(
+      aggregator.rooty_blob_fingerprints(0.5),
+      testing::ElementsAre(seq_fingerprint({sA | sC, sA | sG, sA})));
+
+  auto summary = derive_summary_blob_tree(aggregator, variant_blob_tree, 0.99, 0.5);
   expect_summary_blob_tree_invariants(summary);
 
-  // The variant's root blob is only in 1 of 3 blob trees, but it is kept and its low support is reported faithfully
-  ASSERT_THAT(std::ssize(summary), testing::Gt(0));
-  EXPECT_THAT(summary.fingerprint_of(summary.root), testing::Eq(seq_fingerprint({sA | sC, sA | sG, sA | sG})));
+  // The pseudoroot stands for the variant's root blob anyway, and reports its (low) root support faithfully
+  EXPECT_THAT(summary.pseudoroot_blobs, testing::ElementsAre(variant_blob_tree.root));
+  EXPECT_THAT(
+      variant_blob_tree.at_root().fingerprint, testing::Eq(seq_fingerprint({sA | sC, sA | sG, sA | sG})));
+  EXPECT_THAT(summary.fingerprint_of(summary.root), testing::Eq(k_empty_blob_fingerprint));
   EXPECT_THAT(summary.posterior_support_of(summary.root), testing::DoubleEq(1.0 / 3.0));
-  EXPECT_THAT(summary_blobs(summary), testing::SizeIs(6));  // R, a, b, y, y-c, c
+  EXPECT_THAT(summary_blobs(summary), testing::SizeIs(6));  // Pseudoroot, a, b, y, y-c, c
 }
 
 TEST_F(Poplar_test2, summary_threshold) {
@@ -1634,8 +1857,10 @@ TEST_F(Poplar_test2, summary_threshold) {
   // which comes first in pre-order, so it is compacted away, and its child b hangs off x.
   auto summary0 = derive_summary_blob_tree(aggregator, variant_blob_tree, 0.0);
   expect_summary_blob_tree_invariants(summary0);
-  EXPECT_THAT(summary_blobs(summary0), testing::ElementsAre(b_r, b_x, b_xa, b_a, b_b, b_y, b_yc, b_c));
-  EXPECT_THAT(summary_parent_blobs(summary0), testing::ElementsAre(k_no_blob, b_r, b_x, b_xa, b_x, b_r, b_y, b_yc));
+  EXPECT_THAT(summary_blobs(summary0), testing::ElementsAre(k_no_blob, b_x, b_xa, b_a, b_b, b_y, b_yc, b_c));
+  EXPECT_THAT(
+      summary_parent_blobs(summary0),
+      testing::ElementsAre(k_no_blob, k_no_blob, b_x, b_xa, b_x, k_no_blob, b_y, b_yc));
 
   // `>=` semantics: a threshold of exactly 2/3 still keeps the blobs with support 2/3
   auto summary_two_thirds = derive_summary_blob_tree(aggregator, variant_blob_tree, 2.0 / 3.0);
@@ -1643,13 +1868,16 @@ TEST_F(Poplar_test2, summary_threshold) {
   EXPECT_THAT(summary_blobs(summary_two_thirds), testing::Eq(summary_blobs(summary0)));
   EXPECT_THAT(summary_parent_blobs(summary_two_thirds), testing::Eq(summary_parent_blobs(summary0)));
 
-  // Just above 2/3 and at 1, only blobs in every tree are kept (plus the root)
+  // Just above 2/3 and at 1, only blobs in every tree are kept (plus the pseudoroot, which stands for the root blob)
   for (auto threshold : {0.67, 1.0}) {
     auto summary = derive_summary_blob_tree(aggregator, variant_blob_tree, threshold);
     expect_summary_blob_tree_invariants(summary);
     EXPECT_THAT(summary.posterior_support_threshold, testing::DoubleEq(threshold));
-    EXPECT_THAT(summary_blobs(summary), testing::ElementsAre(b_r, b_a, b_b, b_y, b_yc, b_c));
-    EXPECT_THAT(summary_parent_blobs(summary), testing::ElementsAre(k_no_blob, b_r, b_r, b_r, b_y, b_yc));
+    EXPECT_THAT(summary.pseudoroot_blobs, testing::ElementsAre(b_r));
+    EXPECT_THAT(summary_blobs(summary), testing::ElementsAre(k_no_blob, b_a, b_b, b_y, b_yc, b_c));
+    EXPECT_THAT(
+        summary_parent_blobs(summary),
+        testing::ElementsAre(k_no_blob, k_no_blob, k_no_blob, k_no_blob, b_y, b_yc));
   }
 }
 
@@ -1670,8 +1898,8 @@ TEST_F(Poplar_test2, summary_topology_comes_from_the_donor_tree) {
   expect_summary_blob_tree_invariants(variant_summary);
   ASSERT_THAT(std::ssize(variant_summary), testing::Eq(6));
 
-  // Same size, different shapes: the parent of the blob with sequence CGA is blob C{A|G}A in the first, but the root
-  // in the second
+  // Same size, different shapes: the parent of the blob with sequence CGA is blob C{A|G}A in the first, but the
+  // pseudoroot (which has the empty fingerprint) in the second
   auto parent_fingerprint_of_a = [](const Summary_blob_tree& s) {
     for (const auto& n : index_order_traversal(s)) {
       if (s.fingerprint_of(n) == seq_fingerprint({sC, sG, sA})) { return s.fingerprint_of(s.at(n).parent); }
@@ -1680,7 +1908,7 @@ TEST_F(Poplar_test2, summary_topology_comes_from_the_donor_tree) {
     return Blob_fingerprint{0};
   };
   EXPECT_THAT(parent_fingerprint_of_a(summary), testing::Eq(seq_fingerprint({sC, sA | sG, sA})));
-  EXPECT_THAT(parent_fingerprint_of_a(variant_summary), testing::Eq(seq_fingerprint({sA | sC, sA | sG, sA | sG})));
+  EXPECT_THAT(parent_fingerprint_of_a(variant_summary), testing::Eq(k_empty_blob_fingerprint));
   EXPECT_THAT(summary_parent_blobs(summary), testing::Ne(summary_parent_blobs(variant_summary)));
 
   // Supports reported are the same, because they come from the aggregator
@@ -1691,9 +1919,11 @@ TEST_F(Poplar_test2, summary_topology_comes_from_the_donor_tree) {
     EXPECT_THAT(aggregator.posterior_support_of(blob_fingerprint), testing::DoubleEq(1.0));
   }
   for (const auto& s : index_order_traversal(summary)) {
+    if (s == summary.root) { continue; }
     EXPECT_THAT(summary.posterior_support_of(s), testing::DoubleEq(aggregator.posterior_support_of(summary.fingerprint_of(s))));
   }
   for (const auto& s : index_order_traversal(variant_summary)) {
+    if (s == variant_summary.root) { continue; }
     EXPECT_THAT(
         variant_summary.posterior_support_of(s),
         testing::DoubleEq(aggregator.posterior_support_of(variant_summary.fingerprint_of(s))));
@@ -1720,9 +1950,11 @@ TEST_F(Poplar_reversal_test, summary_keeps_earliest_blob_per_fingerprint) {
   auto summary = derive_summary_blob_tree(aggregator, blob_tree);
   expect_summary_blob_tree_invariants(summary);
 
-  // B3 and B4 are compacted away, as later duplicates of B1 and B_root
-  EXPECT_THAT(summary_blobs(summary), testing::ElementsAre(b_root, b1, b2));
-  EXPECT_THAT(summary_parent_blobs(summary), testing::ElementsAre(k_no_blob, b_root, b1));
+  // The root blob and B4 are both rooty (same fingerprint), but only the first one in pre-order, the root blob, is a
+  // pseudoroot blob.  B3 and B4 are compacted away, as later duplicates of B1 and B_root
+  EXPECT_THAT(summary.pseudoroot_blobs, testing::ElementsAre(b_root));
+  EXPECT_THAT(summary_blobs(summary), testing::ElementsAre(k_no_blob, b1, b2));
+  EXPECT_THAT(summary_parent_blobs(summary), testing::ElementsAre(k_no_blob, k_no_blob, b1));
 }
 
 TEST_F(Poplar_reversal_test, summary_attaches_descendants_of_repeated_blobs_to_nearest_kept_ancestor) {
@@ -1757,8 +1989,314 @@ TEST_F(Poplar_reversal_test, summary_attaches_descendants_of_repeated_blobs_to_n
   expect_summary_blob_tree_invariants(summary);
 
   // B3 and B4 are compacted away, so {y-t2} hangs off B2
-  EXPECT_THAT(summary_blobs(summary), testing::ElementsAre(b_root, b1, b2, b_yt2, b_t2));
-  EXPECT_THAT(summary_parent_blobs(summary), testing::ElementsAre(k_no_blob, b_root, b1, b2, b_yt2));
+  EXPECT_THAT(summary_blobs(summary), testing::ElementsAre(k_no_blob, b1, b2, b_yt2, b_t2));
+  EXPECT_THAT(summary_parent_blobs(summary), testing::ElementsAre(k_no_blob, k_no_blob, b1, b2, b_yt2));
+}
+
+TEST_F(Poplar_test2, aggregator_one_blob_tree_root_support) {
+  auto blob_tree = derive_blob_tree(tree);
+  auto aggregator = Blob_support_aggregator{};
+  aggregator.add_blob_tree(blob_tree);
+
+  // Only the root blob's fingerprint has any root support
+  auto root_fingerprint = seq_fingerprint({sA | sC, sA | sG, sA});
+  EXPECT_THAT(blob_tree.at_root().fingerprint, testing::Eq(root_fingerprint));
+  EXPECT_THAT(aggregator.root_blob_counts, testing::UnorderedElementsAre(testing::Pair(root_fingerprint, 1)));
+  EXPECT_THAT(aggregator.posterior_root_support_of(root_fingerprint), testing::DoubleEq(1.0));
+  for (const auto& blob : index_order_traversal(blob_tree)) {
+    if (blob == blob_tree.root) { continue; }
+    EXPECT_THAT(aggregator.posterior_root_support_of(blob_tree.at(blob).fingerprint), testing::DoubleEq(0.0));
+    EXPECT_THAT(aggregator.posterior_support_of(blob_tree.at(blob).fingerprint), testing::DoubleEq(1.0));
+  }
+  EXPECT_THAT(aggregator.posterior_root_support_of(seq_fingerprint({sG, sG, sG})), testing::DoubleEq(0.0));
+}
+
+TEST_F(Poplar_root_test, aggregator_root_supports) {
+  auto tree_AC = derive_blob_tree(rooted_in_AC());
+  auto tree_C = derive_blob_tree(rooted_in_C());
+  auto aggregator = aggregate({&tree_AC, &tree_AC, &tree_AC, &tree_C});
+
+  // 3 of 4 blob trees have the root blob {A,C}, and 1 of 4 has {C}
+  EXPECT_THAT(aggregator.num_blob_trees, testing::Eq(4));
+  EXPECT_THAT(aggregator.posterior_root_support_of(seq_fingerprint({sA | sC})), testing::DoubleEq(0.75));
+  EXPECT_THAT(aggregator.posterior_root_support_of(seq_fingerprint({sC})), testing::DoubleEq(0.25));
+  for (const auto& fingerprint : {seq_fingerprint({sA}), seq_fingerprint({sC | sG}), seq_fingerprint({sG})}) {
+    EXPECT_THAT(aggregator.posterior_root_support_of(fingerprint), testing::DoubleEq(0.0));
+  }
+
+  // All blobs are in every blob tree, whether they are at the root or not
+  for (const auto& fingerprint : fingerprints_of(tree_AC)) {
+    EXPECT_THAT(aggregator.posterior_support_of(fingerprint), testing::DoubleEq(1.0));
+  }
+}
+
+TEST_F(Poplar_reversal_test, aggregator_root_fingerprint_that_is_also_a_non_root_fingerprint) {
+  // B_root and B4 have the same fingerprint {A}: it counts once as a root, once as a blob in the tree
+  auto blob_tree = derive_blob_tree(tree);
+  auto aggregator = Blob_support_aggregator{};
+  aggregator.add_blob_tree(blob_tree);
+
+  EXPECT_THAT(aggregator.root_blob_counts, testing::UnorderedElementsAre(testing::Pair(seq_fingerprint({sA}), 1)));
+  EXPECT_THAT(aggregator.blob_tree_counts.at(seq_fingerprint({sA})), testing::Eq(1));
+  EXPECT_THAT(aggregator.posterior_root_support_of(seq_fingerprint({sA})), testing::DoubleEq(1.0));
+}
+
+TEST_F(Poplar_root_test, aggregator_rooty_blob_fingerprints) {
+  auto tree_AC = derive_blob_tree(rooted_in_AC());
+  auto tree_C = derive_blob_tree(rooted_in_C());
+  auto tree_CG = derive_blob_tree(rooted_in_CG());
+
+  // Root supports: {A,C} 1/2, {C} 1/4, {C,G} 1/4.  The last two are tied, so they come in order of fingerprint.
+  auto aggregator = aggregate({&tree_AC, &tree_C, &tree_AC, &tree_CG});
+  auto fp_ac = seq_fingerprint({sA | sC});
+  auto fp_c = seq_fingerprint({sC});
+  auto fp_cg = seq_fingerprint({sC | sG});
+  auto lo = std::min(fp_c, fp_cg);
+  auto hi = std::max(fp_c, fp_cg);
+  ASSERT_THAT(lo, testing::Ne(hi));
+
+  EXPECT_THAT(aggregator.rooty_blob_fingerprints(0.0), testing::IsEmpty());
+  EXPECT_THAT(aggregator.rooty_blob_fingerprints(0.5), testing::ElementsAre(fp_ac));      // 1/2 >= 1/2: stop there
+  EXPECT_THAT(aggregator.rooty_blob_fingerprints(0.51), testing::ElementsAre(fp_ac, lo));
+  EXPECT_THAT(aggregator.rooty_blob_fingerprints(0.75), testing::ElementsAre(fp_ac, lo));  // 3/4 >= 3/4: stop there
+  EXPECT_THAT(aggregator.rooty_blob_fingerprints(0.76), testing::ElementsAre(fp_ac, lo, hi));
+  EXPECT_THAT(aggregator.rooty_blob_fingerprints(1.0), testing::ElementsAre(fp_ac, lo, hi));
+
+  // The order in which blob trees were added makes no difference
+  auto reversed_aggregator = aggregate({&tree_CG, &tree_AC, &tree_C, &tree_AC});
+  for (auto threshold : {0.0, 0.5, 0.51, 0.75, 0.76, 1.0}) {
+    EXPECT_THAT(
+        reversed_aggregator.rooty_blob_fingerprints(threshold),
+        testing::Eq(aggregator.rooty_blob_fingerprints(threshold)))
+        << "Threshold " << threshold;
+  }
+}
+
+TEST_F(Poplar_root_test, summary_with_stable_root) {
+  // All the blob trees have the same root blob: the pseudoroot just stands for it
+  auto blob_tree = derive_blob_tree(rooted_in_AC());
+  auto aggregator = aggregate({&blob_tree, &blob_tree});
+  auto summary = derive_summary_blob_tree(aggregator, blob_tree);
+
+  expect_summary_mirrors_topology(summary);
+  EXPECT_THAT(summary.pseudoroot_blobs, testing::ElementsAre(blob_tree.root));
+  EXPECT_THAT(summary.posterior_support_of(summary.root), testing::DoubleEq(1.0));
+}
+
+TEST_F(Poplar_root_test, summary_without_rooty_blobs) {
+  // With a root support threshold of 0, there are no rooty blobs and the pseudoroot just stands for the donor's root
+  auto tree_AC = derive_blob_tree(rooted_in_AC());
+  auto tree_C = derive_blob_tree(rooted_in_C());
+  auto aggregator = aggregate({&tree_AC, &tree_C});
+  auto [a, ac, c, cg, g] = chain_of(tree_AC);
+
+  auto summary = derive_summary_blob_tree(aggregator, tree_AC, 0.99, 0.0);
+  expect_summary_blob_tree_invariants(summary);
+  EXPECT_THAT(summary.root_support_threshold, testing::DoubleEq(0.0));
+  EXPECT_THAT(summary.pseudoroot_blobs, testing::ElementsAre(ac));
+  EXPECT_THAT(summary.posterior_support_of(summary.root), testing::DoubleEq(0.5));  // {A,C} is the root blob in 1 of 2
+  EXPECT_THAT(summary_blobs(summary), testing::ElementsAre(k_no_blob, a, c, cg, g));
+  EXPECT_THAT(summary_parent_blobs(summary), testing::ElementsAre(k_no_blob, k_no_blob, k_no_blob, c, cg));
+}
+
+TEST_F(Poplar_root_test, summary_folds_adjacent_rooty_blobs_into_the_pseudoroot) {
+  // The root oscillates between B_AC and B_C, which are adjacent
+  auto tree_AC = derive_blob_tree(rooted_in_AC());
+  auto tree_C = derive_blob_tree(rooted_in_C());
+  auto aggregator = aggregate({&tree_AC, &tree_C});
+  ASSERT_THAT(aggregator.rooty_blob_fingerprints(0.95), testing::SizeIs(2));
+
+  auto summary = derive_summary_blob_tree(aggregator, tree_AC);  // Default thresholds
+  expect_summary_blob_tree_invariants(summary);
+  auto [a, ac, c, cg, g] = chain_of(tree_AC);
+  EXPECT_THAT(summary.pseudoroot_blobs, testing::ElementsAre(ac, c));
+  EXPECT_THAT(summary.fingerprint_of(summary.root), testing::Eq(k_empty_blob_fingerprint));
+  EXPECT_THAT(summary.posterior_support_of(summary.root), testing::DoubleEq(1.0));
+
+  // The pseudoroot's children are the kept blobs closest to the pseudoroot blobs: B_A (below B_AC) and B_CG (below B_C)
+  EXPECT_THAT(summary_blobs(summary), testing::ElementsAre(k_no_blob, a, cg, g));
+  EXPECT_THAT(summary_parent_blobs(summary), testing::ElementsAre(k_no_blob, k_no_blob, k_no_blob, cg));
+}
+
+TEST_F(Poplar_root_test, summary_folds_connector_blobs_into_the_pseudoroot) {
+  // The root oscillates between B_AC and B_CG, which have B_C between them, and is never in B_C itself
+  auto tree_AC = derive_blob_tree(rooted_in_AC());
+  auto tree_CG = derive_blob_tree(rooted_in_CG());
+  auto aggregator = aggregate({&tree_AC, &tree_CG});
+  EXPECT_THAT(aggregator.posterior_root_support_of(seq_fingerprint({sC})), testing::DoubleEq(0.0));
+
+  auto summary = derive_summary_blob_tree(aggregator, tree_AC);
+  expect_summary_blob_tree_invariants(summary);
+  auto [a, ac, c, cg, g] = chain_of(tree_AC);
+  EXPECT_THAT(summary.pseudoroot_blobs, testing::ElementsAre(ac, c, cg));
+  EXPECT_THAT(summary.posterior_support_of(summary.root), testing::DoubleEq(1.0));  // 1/2 for B_AC + 1/2 for B_CG
+  EXPECT_THAT(summary_blobs(summary), testing::ElementsAre(k_no_blob, a, g));
+  EXPECT_THAT(summary_parent_blobs(summary), testing::ElementsAre(k_no_blob, k_no_blob, k_no_blob));
+}
+
+TEST_F(Poplar_root_test, summary_always_folds_the_donors_root_blob_even_if_it_is_far_from_the_rooty_blobs) {
+  // Only B_AC is ever the root blob, but the donor is rooted in B_CG, so the path from there to B_AC is folded too
+  auto tree_AC = derive_blob_tree(rooted_in_AC());
+  auto tree_CG = derive_blob_tree(rooted_in_CG());
+  auto aggregator = aggregate({&tree_AC, &tree_AC, &tree_AC});
+  EXPECT_THAT(aggregator.rooty_blob_fingerprints(0.95), testing::ElementsAre(seq_fingerprint({sA | sC})));
+  EXPECT_THAT(aggregator.posterior_root_support_of(tree_CG.at_root().fingerprint), testing::DoubleEq(0.0));
+
+  auto summary = derive_summary_blob_tree(aggregator, tree_CG);
+  expect_summary_blob_tree_invariants(summary);
+  auto [a, ac, c, cg, g] = chain_of(tree_CG);
+  EXPECT_THAT(summary.pseudoroot_blobs, testing::ElementsAre(cg, c, ac));  // Pre-order in the donor
+  EXPECT_THAT(summary.posterior_support_of(summary.root), testing::DoubleEq(1.0));
+  EXPECT_THAT(summary_blobs(summary), testing::ElementsAre(k_no_blob, g, a));
+  EXPECT_THAT(summary_parent_blobs(summary), testing::ElementsAre(k_no_blob, k_no_blob, k_no_blob));
+}
+
+TEST_F(Poplar_root_test, summary_folds_the_same_blobs_from_different_donors) {
+  // Whichever of the two rootings the donor has, the same fingerprints are folded and the same ones are kept (the
+  // orientation, and so the order of the pseudoroot blobs, differs)
+  auto tree_AC = derive_blob_tree(rooted_in_AC());
+  auto tree_C = derive_blob_tree(rooted_in_C());
+  auto aggregator = aggregate({&tree_AC, &tree_C});
+
+  auto summary_AC = derive_summary_blob_tree(aggregator, tree_AC);
+  auto summary_C = derive_summary_blob_tree(aggregator, tree_C);
+  expect_summary_blob_tree_invariants(summary_AC);
+  expect_summary_blob_tree_invariants(summary_C);
+
+  auto [a_AC, ac_AC, c_AC, cg_AC, g_AC] = chain_of(tree_AC);
+  auto [a_C, ac_C, c_C, cg_C, g_C] = chain_of(tree_C);
+  EXPECT_THAT(summary_AC.pseudoroot_blobs, testing::ElementsAre(ac_AC, c_AC));
+  EXPECT_THAT(summary_C.pseudoroot_blobs, testing::ElementsAre(c_C, ac_C));
+  EXPECT_THAT(summary_AC.posterior_support_of(summary_AC.root), testing::DoubleEq(1.0));
+  EXPECT_THAT(summary_C.posterior_support_of(summary_C.root), testing::DoubleEq(1.0));
+
+  EXPECT_THAT(summary_blobs(summary_AC), testing::ElementsAre(k_no_blob, a_AC, cg_AC, g_AC));
+  EXPECT_THAT(summary_blobs(summary_C), testing::ElementsAre(k_no_blob, a_C, cg_C, g_C));
+  EXPECT_THAT(
+      summary_parent_blobs(summary_AC),
+      testing::ElementsAre(k_no_blob, k_no_blob, k_no_blob, cg_AC));
+  EXPECT_THAT(
+      summary_parent_blobs(summary_C),
+      testing::ElementsAre(k_no_blob, k_no_blob, k_no_blob, cg_C));
+}
+
+// Independent expectation for `query_blob_set_sequence`: expand every blob's `Blob_sequence` into a full sequence of
+// states, or them together, and compare with the result of `query_blob_set_sequence`, expanded in the same way
+static auto expect_blob_set_sequence_is_union_of_blob_sequences(
+    const Blob_tree& blob_tree, const Real_sequence& ref_sequence, const std::vector<Blob_index>& blobs) -> void {
+
+  auto ref = Sequence{};
+  for (const auto& letter : ref_sequence) { ref.push_back(to_seq_letter(letter)); }
+
+  auto expected = Sequence(std::ssize(ref), Seq_letters::none);
+  for (const auto& blob : blobs) {
+    auto blob_sequence = query_blob_sequence(blob_tree, blob);
+    auto full = ref;
+    for (const auto& [site, from_state, to_state] : blob_sequence.mutations) { full[site] = to_seq_letter(to_state); }
+    for (const auto& [site, state1, state2] : blob_sequence.ambiguities) {
+      full[site] = to_seq_letter(state1) | to_seq_letter(state2);
+    }
+    for (auto l = Site_index{0}; l != std::ssize(full); ++l) { expected[l] |= full[l]; }
+  }
+
+  auto result = query_blob_set_sequence(blob_tree, blobs, ref_sequence);
+  auto actual = ref;
+  auto previous_site = Site_index{-1};
+  for (const auto& [site, ref_state, states] : result.sites) {
+    EXPECT_THAT(site, testing::Gt(previous_site));  // Sorted, no repeats
+    previous_site = site;
+    EXPECT_THAT(ref_state, testing::Eq(ref_sequence[site]));
+    EXPECT_THAT(states, testing::Ne(to_seq_letter(ref_state))) << "Site " << site << " should have been left out";
+    actual[site] = states;
+  }
+  EXPECT_THAT(actual, testing::Eq(expected)) << seq_to_str(actual) << " vs. expected " << seq_to_str(expected);
+  EXPECT_THAT(result.missing_sites, testing::Eq(blob_tree.missing_sites));
+}
+
+// All the blobs, each blob on its own, and the root blob with each other blob
+static auto expect_blob_set_sequences_consistent(const Phylo_tree& tree) -> void {
+  auto blob_tree = derive_blob_tree(tree);
+  auto all_blobs = std::vector<Blob_index>{};
+  for (const auto& blob : index_order_traversal(blob_tree)) { all_blobs.push_back(blob); }
+  expect_blob_set_sequence_is_union_of_blob_sequences(blob_tree, tree.ref_sequence, all_blobs);
+  for (const auto& blob : all_blobs) {
+    expect_blob_set_sequence_is_union_of_blob_sequences(blob_tree, tree.ref_sequence, {blob});
+    expect_blob_set_sequence_is_union_of_blob_sequences(blob_tree, tree.ref_sequence, {blob_tree.root, blob});
+  }
+}
+
+TEST_F(Poplar_test, blob_set_sequences_are_unions_of_blob_sequences) { expect_blob_set_sequences_consistent(tree); }
+TEST_F(Poplar_test2, blob_set_sequences_are_unions_of_blob_sequences) {
+  expect_blob_set_sequences_consistent(tree);
+  expect_blob_set_sequences_consistent(variant_with_site_2_history_via_y());
+  expect_blob_set_sequences_consistent(variant_with_A0C_on_tips());
+  expect_blob_set_sequences_consistent(variant_with_back_mutation_on_x());
+}
+TEST_F(Poplar_test3, blob_set_sequences_are_unions_of_blob_sequences) { expect_blob_set_sequences_consistent(tree); }
+TEST_F(Poplar_test4, blob_set_sequences_are_unions_of_blob_sequences) { expect_blob_set_sequences_consistent(tree); }
+TEST_F(Poplar_test5, blob_set_sequences_are_unions_of_blob_sequences) { expect_blob_set_sequences_consistent(tree); }
+TEST_F(Poplar_reversal_test, blob_set_sequences_are_unions_of_blob_sequences) {
+  expect_blob_set_sequences_consistent(tree);
+}
+TEST_F(Poplar_root_test, blob_set_sequences_are_unions_of_blob_sequences) {
+  expect_blob_set_sequences_consistent(rooted_in_AC());
+  expect_blob_set_sequences_consistent(rooted_in_C());
+  expect_blob_set_sequences_consistent(rooted_in_CG());
+}
+
+TEST_F(Poplar_root_test, blob_set_sequence_explicit_expectations) {
+  using Site = Blob_set_sequence_site;
+  auto tree_AC = derive_blob_tree(rooted_in_AC());  // Reference sequence A
+  auto [a, ac, c, cg, g] = chain_of(tree_AC);
+  const auto ref_A = rooted_in_AC().ref_sequence;
+
+  auto sites_of = [&](std::vector<Blob_index> blobs) { return query_blob_set_sequence(tree_AC, blobs, ref_A).sites; };
+
+  // Blob sequences: B_A is {A}, B_AC is {A|C}, B_C is {C}, B_CG is {C|G}, B_G is {G}
+  EXPECT_THAT(sites_of({a}), testing::IsEmpty());
+  EXPECT_THAT(sites_of({c}), testing::ElementsAre(Site{0, rA, sC}));
+  EXPECT_THAT(sites_of({g}), testing::ElementsAre(Site{0, rA, sG}));
+  EXPECT_THAT(sites_of({ac}), testing::ElementsAre(Site{0, rA, sA | sC}));
+  EXPECT_THAT(sites_of({a, ac, c}), testing::ElementsAre(Site{0, rA, sA | sC}));
+  EXPECT_THAT(sites_of({a, g}), testing::ElementsAre(Site{0, rA, sA | sG}));
+  EXPECT_THAT(sites_of({ac, c, cg}), testing::ElementsAre(Site{0, rA, sA | sC | sG}));
+  EXPECT_THAT(sites_of({c, cg, g}), testing::ElementsAre(Site{0, rA, sC | sG}));
+
+  // Same blobs, same sequences, but a different reference sequence
+  auto tree_CG = derive_blob_tree(rooted_in_CG());  // Reference sequence G
+  auto chain_CG = chain_of(tree_CG);
+  const auto ref_G = rooted_in_CG().ref_sequence;
+  auto sites_of_CG = [&](std::vector<Blob_index> blobs) {
+    return query_blob_set_sequence(tree_CG, blobs, ref_G).sites;
+  };
+  EXPECT_THAT(sites_of_CG({chain_CG.g}), testing::IsEmpty());
+  EXPECT_THAT(sites_of_CG({chain_CG.c}), testing::ElementsAre(Site{0, rG, sC}));
+  EXPECT_THAT(sites_of_CG({chain_CG.c, chain_CG.cg}), testing::ElementsAre(Site{0, rG, sC | sG}));
+  EXPECT_THAT(
+      sites_of_CG({chain_CG.a, chain_CG.ac, chain_CG.c}), testing::ElementsAre(Site{0, rG, sA | sC}));
+}
+
+TEST_F(Poplar_reversal_test, blob_set_sequence_of_a_mutation_and_its_reversal) {
+  // B_root{A} -> B1{A|C} -> B2{C} -> B3{C|A} -> B4{A}
+  auto blob_tree = derive_blob_tree(tree);
+  auto b_root = blob_tree.node_2_blob[r];
+  auto b2 = blob_tree.node_2_blob[x];
+  auto b4 = blob_tree.node_2_blob[y];
+  using Site = Blob_set_sequence_site;
+  auto sites_of = [&](std::vector<Blob_index> blobs) {
+    return query_blob_set_sequence(blob_tree, blobs, ref_sequence).sites;
+  };
+
+  EXPECT_THAT(sites_of({b_root, b4}), testing::IsEmpty());  // Both have the reference state: site left out
+  EXPECT_THAT(sites_of({b2}), testing::ElementsAre(Site{0, rA, sC}));
+  EXPECT_THAT(sites_of({b_root, b2, b4}), testing::ElementsAre(Site{0, rA, sA | sC}));
+}
+
+TEST_F(Poplar_test, blob_set_sequence_reports_missing_sites) {
+  auto blob_tree = derive_blob_tree(tree);
+  auto blobs = std::vector<Blob_index>{blob_tree.root};
+  auto result = query_blob_set_sequence(blob_tree, blobs, tree.ref_sequence);
+  EXPECT_THAT(result.missing_sites, testing::ElementsAre(Site_interval{3, 4}));
 }
 
 TEST_F(Poplar_test, matches_naive_reference) {

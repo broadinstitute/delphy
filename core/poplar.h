@@ -5,6 +5,7 @@
 #include <memory>
 #include <optional>
 #include <ostream>
+#include <span>
 #include <utility>
 #include <vector>
 
@@ -472,6 +473,40 @@ auto query_blob_sequence(
     Blob_index blob)
     -> Blob_sequence;
 
+// The "sequence" of a *set* of blobs (e.g., the blobs folded into the pseudoroot of a summary blob tree, see below):
+// at each site where some blob in the set differs from the reference sequence, the states taken by any of the blobs
+// there, as a `Seq_letter` that has a bit for every such state (the reference state included if some blob has it, and
+// both states of an ambiguous blob).  The meaning is "some blob in the set takes this state", not "the state is
+// unresolved", and no claim is made about the posterior support of the different states.  Like `Blob_sequence`, it is
+// sparse and relative to the reference sequence.  No fingerprint is calculated for it.
+struct Blob_set_sequence_site {
+  Site_index site;
+  Real_seq_letter ref_state;  // State in the reference sequence
+  Seq_letter states;          // Union of the states of the blobs at this site (1 to 4 bases)
+
+  auto operator==(const Blob_set_sequence_site& that) const -> bool = default;
+};
+inline auto operator<<(std::ostream& os, const Blob_set_sequence_site& s) -> std::ostream& {
+  return os << absl::StreamFormat(
+      "Blob_set_sequence_site{%c -> %c @ %d}",
+      to_char(s.ref_state),
+      to_char(s.states),
+      s.site);
+}
+struct Blob_set_sequence {
+  Interval_set<> missing_sites;                // Sites missing in the whole tree, as in Blob_sequence
+  std::vector<Blob_set_sequence_site> sites;   // Sorted by site; only sites where some blob differs from the reference
+};
+
+// Requires at least one blob, all in `blob_tree`; `ref_sequence` is the reference sequence that `blob_tree` is
+// relative to (the `ref_sequence` of the `Phylo_tree` it was derived from).  Sites where every blob has the reference
+// state are omitted.
+auto query_blob_set_sequence(
+    const Blob_tree& blob_tree,
+    std::span<const Blob_index> blobs,
+    const Real_sequence& ref_sequence)
+    -> Blob_set_sequence;
+
 // Although we record all the blob fingerprints directly, as a sanity check, we can also
 // calculate a blob fingerprint from scratch (and independently of the sequence deltas)
 // from a Blob_sequence and the reference sequence it refers to
@@ -488,9 +523,16 @@ auto calc_blob_fingerprint(
 //
 // All the blob trees added to an aggregator must be derived from samples of the posterior tree distribution of a
 // single dataset (in particular, all must have the same number of sites; this is not checked).
+//
+// The aggregator also records which blob was in root position in each blob tree.  The "root support" of a fingerprint
+// is the fraction of the blob trees seen so far whose root blob has that fingerprint (the "probability of being in root
+// position").  The "rooty blobs" are the members of the smallest set of fingerprints whose root supports add up to at
+// least a threshold; they are the blobs that take turns being the root blob as the root oscillates between posterior
+// trees.
 struct Blob_support_aggregator {
   int num_blob_trees = 0;
   absl::flat_hash_map<Blob_fingerprint, int> blob_tree_counts;  // Number of blob trees with a blob with each fingerprint
+  absl::flat_hash_map<Blob_fingerprint, int> root_blob_counts;  // Number of blob trees whose root blob has each fingerprint
 
   // Add one more blob tree.  A fingerprint that occurs in several blobs of the same blob tree still only counts once
   // for that blob tree.  Cost is linear in the size of `blob_tree`.
@@ -499,25 +541,44 @@ struct Blob_support_aggregator {
   // Fraction of the blob trees added so far that contain a blob with this fingerprint (0 for fingerprints never
   // seen).  Requires at least 1 blob tree.
   auto posterior_support_of(Blob_fingerprint fingerprint) const -> double;
+
+  // Fraction of the blob trees added so far whose root blob has this fingerprint (0 for fingerprints never seen at
+  // the root).  Requires at least 1 blob tree.
+  auto posterior_root_support_of(Blob_fingerprint fingerprint) const -> double;
+
+  // The fingerprints of the rooty blobs: the smallest set of fingerprints that account for at least
+  // `root_support_threshold` of the root positions, in decreasing order of root support (ties broken by increasing
+  // fingerprint, to be deterministic).  A threshold of 0 gives the empty set.  Requires at least 1 blob tree and a
+  // threshold in [0, 1].
+  auto rooty_blob_fingerprints(double root_support_threshold) const -> std::vector<Blob_fingerprint>;
 };
 
-// A "summary blob tree" keeps only the blobs of a single blob tree (the "topology tree") whose fingerprints have high
-// posterior support (at least a threshold, 99% by default), and "compacts away" all the others: a blob in the
+// A "summary blob tree" keeps only the blobs of a single blob tree (the "topology tree", or "donor") whose fingerprints
+// have high posterior support (at least a threshold, 99% by default), and "compacts away" all the others: a blob in the
 // summary tree has as children the earliest kept blobs below it in the topology tree.  At most one blob per
 // fingerprint is kept: the first one in a pre-order traversal of the topology tree (among blobs on the same path from
 // the root, the one closest to the root, i.e., the earliest in time); other blobs with that fingerprint are compacted
-// away like any low-support blob.  The root blob of the topology tree is always kept, regardless of its support, so
-// that the summary is a proper tree with a single root (but see the root-folding TODO below).
+// away like any low-support blob.
+//
+// The root of a summary blob tree is always a "pseudoroot", a node with `blob == k_no_blob`, which stands for several
+// blobs of the topology tree at once, the "pseudoroot blobs".  This sidesteps the oscillation of the root blob between
+// posterior trees.  The pseudoroot blobs are the nodes of the minimal spanning tree (MST) in the topology tree of: the
+// rooty blobs that are present in the topology tree (see `Blob_support_aggregator::rooty_blob_fingerprints()`; if a
+// rooty fingerprint occurs in several blobs, the first one in pre-order is used) and the topology tree's own root blob.
+// The latter makes the MST always exist and always have the topology tree's root blob as its top, so that the
+// orientation of the topology tree is preserved.  The children of the pseudoroot are the earliest kept blobs below the
+// pseudoroot blobs that aren't pseudoroot blobs themselves.  The pseudoroot blobs' fingerprints count as kept, so no
+// other summary blob has one of them.
 //
 // A summary blob tree is not self-contained.  It holds pointers to the topology tree and to the support aggregator it
 // was derived from, which the caller must keep alive as long as the summary tree.  A summary blob is just an index
-// into the topology tree (everything else, like sequence, member nodes and seeds, is one lookup away there).
-// Supports are not copied: they are looked up in the aggregator, so a new summary tree should be derived whenever the
-// aggregator is updated.
+// into the topology tree (everything else, like sequence, member nodes and seeds, is one lookup away there), except
+// for the pseudoroot, whose pseudoroot blobs are listed in `pseudoroot_blobs`.  Supports are not copied: they are
+// looked up in the aggregator, so a new summary tree should be derived whenever the aggregator is updated.
 using Summary_blob_index = Node_index;  // Not to be confused with a Blob_index into a Blob_tree
 
 struct Summary_blob_node : public Nary_node {
-  Blob_index blob;  // Corresponding blob in the summary tree's topology tree (deliberately not default-initialized)
+  Blob_index blob;  // Corresponding blob in the summary tree's topology tree, or k_no_blob for the pseudoroot (deliberately not default-initialized)
 
   auto operator==(const Summary_blob_node& that) const -> bool = default;
 };
@@ -528,28 +589,30 @@ struct Summary_blob_tree : public Tree<Summary_blob_node> {
   const Blob_tree* topology_tree = nullptr;                     // Donates the topology
   const Blob_support_aggregator* support_aggregator = nullptr;  // Holds the supports of all fingerprints
   double posterior_support_threshold = 0.0;                     // Threshold used to decide which blobs to keep
+  double root_support_threshold = 0.0;                          // Threshold used to decide which blobs are rooty
+  std::vector<Blob_index> pseudoroot_blobs;                     // Blobs of the topology tree folded into the pseudoroot, in pre-order
 
-  // Fingerprint and posterior support of a summary blob (via the blob in the topology tree)
+  // Fingerprint and posterior support of a summary blob (via the blob in the topology tree).  Queries on the
+  // pseudoroot don't fail: its fingerprint is `k_empty_blob_fingerprint`, and its posterior support is the sum of the
+  // root supports of the distinct fingerprints of the pseudoroot blobs (i.e., the fraction of blob trees whose root
+  // blob is one of the pseudoroot blobs), which is a different kind of quantity from the support of the other blobs.
   auto fingerprint_of(Summary_blob_index summary_blob) const -> Blob_fingerprint;
   auto posterior_support_of(Summary_blob_index summary_blob) const -> double;
 };
-
-inline constexpr auto k_default_summary_blob_support_threshold = 0.99;
 
 // `topology_tree` donates the topology: a blob B in the summary tree has as children the earliest blobs below B in
 // `topology_tree` that are kept (see above).  Typically, `topology_tree` is the most recent blob tree added to
 // `support_aggregator`, but any blob tree can be used.  Cost is linear in the size of `topology_tree`, no matter how
 // many blob trees `support_aggregator` has seen.  The indices of the summary blobs are unspecified.
-// Requires `support_aggregator.num_blob_trees > 0` and a threshold in [0, 1].
+// A `root_support_threshold` of 0 gives an empty set of rooty blobs, so that the pseudoroot only stands for the root
+// blob of `topology_tree`.
+// Requires `support_aggregator.num_blob_trees > 0` and thresholds in [0, 1].
 auto derive_summary_blob_tree(
     const Blob_support_aggregator& support_aggregator,
     const Blob_tree& topology_tree,
-    double posterior_support_threshold = k_default_summary_blob_support_threshold)
+    double posterior_support_threshold = 0.99,
+    double root_support_threshold = 0.95)
     -> Summary_blob_tree;
-
-// TODO: Implement root-folding.  It'll be something like: find and mark the smallest set of blob nodes that cover
-// the blob tree roots ~99% of the time, then in each collapsed blob tree, find the MST of those root-candidate blobs
-// and collapse that MST into a single "rooty" blob.
 
 }  // namespace delphy
 
