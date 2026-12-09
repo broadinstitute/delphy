@@ -1831,13 +1831,50 @@ auto delphy_blob_support_aggregator_get_posterior_support_of(
 
 EMSCRIPTEN_KEEPALIVE
 extern "C"
+auto delphy_blob_support_aggregator_get_posterior_root_support_of(
+    Delphy_context& /*ctx*/,
+    const Blob_support_aggregator& aggregator,
+    uint64_t fingerprint)
+    -> double {
+  static_assert(std::is_same_v<Blob_fingerprint, uint64_t>, "If Blob_fingerprint is not uint64_t, delphy_blob_support_aggregator_get_posterior_root_support_of needs to change, as do probably the JS-side of the WASM interfaces");
+  return aggregator.posterior_root_support_of(fingerprint);
+}
+
+// The rooty blob fingerprints are enumerated with a count and an nth getter.  Each call recomputes the (short) sorted
+// list.
+EMSCRIPTEN_KEEPALIVE
+extern "C"
+auto delphy_blob_support_aggregator_get_num_rooty_blobs(
+    Delphy_context& /*ctx*/,
+    const Blob_support_aggregator& aggregator,
+    double root_support_threshold)
+    -> int {
+  return std::ssize(aggregator.rooty_blob_fingerprints(root_support_threshold));
+}
+
+EMSCRIPTEN_KEEPALIVE
+extern "C"
+auto delphy_blob_support_aggregator_get_nth_rooty_blob_fingerprint(
+    Delphy_context& /*ctx*/,
+    const Blob_support_aggregator& aggregator,
+    double root_support_threshold,
+    int n)
+    -> uint64_t {
+  static_assert(std::is_same_v<Blob_fingerprint, uint64_t>, "If Blob_fingerprint is not uint64_t, delphy_blob_support_aggregator_get_nth_rooty_blob_fingerprint needs to change, as do probably the JS-side of the WASM interfaces");
+  return aggregator.rooty_blob_fingerprints(root_support_threshold).at(n);
+}
+
+EMSCRIPTEN_KEEPALIVE
+extern "C"
 auto delphy_derive_summary_blob_tree(
     Delphy_context& /*ctx*/,
     const Blob_support_aggregator& aggregator,
     const Blob_tree& topology_blob_tree,
-    double posterior_support_threshold)
+    double posterior_support_threshold,
+    double root_support_threshold)
     -> Summary_blob_tree* {
-  return new Summary_blob_tree{derive_summary_blob_tree(aggregator, topology_blob_tree, posterior_support_threshold)};
+  return new Summary_blob_tree{
+      derive_summary_blob_tree(aggregator, topology_blob_tree, posterior_support_threshold, root_support_threshold)};
 }
 
 EMSCRIPTEN_KEEPALIVE
@@ -1924,6 +1961,95 @@ auto delphy_summary_blob_tree_get_posterior_support_of(
     Summary_blob_index summary_blob)
     -> double {
   return summary_blob_tree.posterior_support_of(summary_blob);
+}
+
+// The root of a summary blob tree is always a pseudoroot, which stands for several blobs of the topology blob tree (see
+// `Summary_blob_tree`): its `get_blob_of` is -1, its `get_fingerprint_of` is 0, and its `get_posterior_support_of` is
+// the fraction of blob trees whose root blob is one of those blobs.  The topology blob tree blobs it stands for are
+// enumerated here.
+
+EMSCRIPTEN_KEEPALIVE
+extern "C"
+auto delphy_summary_blob_tree_get_num_pseudoroot_blobs(
+    Delphy_context& /*ctx*/,
+    const Summary_blob_tree& summary_blob_tree)
+    -> int {
+  return std::ssize(summary_blob_tree.pseudoroot_blobs);
+}
+
+EMSCRIPTEN_KEEPALIVE
+extern "C"
+auto delphy_summary_blob_tree_get_nth_pseudoroot_blob(
+    Delphy_context& /*ctx*/,
+    const Summary_blob_tree& summary_blob_tree,
+    int n)
+    -> Blob_index {
+  return summary_blob_tree.pseudoroot_blobs.at(n);
+}
+
+// A `Blob_set_sequence` (see `query_blob_set_sequence`) is self-contained, like a `Blob_sequence`: it can be used after
+// the summary blob tree and the `Phylo_tree` it was queried with have been deleted.
+
+// `donor` MUST be the `Phylo_tree` that the summary blob tree's topology blob tree was derived from: blob trees are
+// relative to the reference sequence of their `Phylo_tree`, which differs between rootings of the same tree, and a
+// `Blob_tree` does not store it.  (Only a tree of the wrong size is detected.)
+EMSCRIPTEN_KEEPALIVE
+extern "C"
+auto delphy_query_summary_blob_tree_pseudoroot_sequence(
+    Delphy_context& /*ctx*/,
+    const Summary_blob_tree& summary_blob_tree,
+    const Phylo_tree& donor)
+    -> Blob_set_sequence* {
+  CHECK_EQ(std::ssize(donor), std::ssize(summary_blob_tree.topology_tree->node_2_blob));
+  return new Blob_set_sequence{
+      query_blob_set_sequence(*summary_blob_tree.topology_tree, summary_blob_tree.pseudoroot_blobs, donor.ref_sequence)};
+}
+
+EMSCRIPTEN_KEEPALIVE
+extern "C"
+auto delphy_blob_set_sequence_delete(Delphy_context& /*ctx*/, Blob_set_sequence* blob_set_sequence) -> void {
+  delete blob_set_sequence;
+}
+
+EMSCRIPTEN_KEEPALIVE
+extern "C"
+auto delphy_blob_set_sequence_get_num_sites(
+    Delphy_context& /*ctx*/,
+    const Blob_set_sequence& blob_set_sequence)
+    -> int {
+  return std::ssize(blob_set_sequence.sites);
+}
+
+EMSCRIPTEN_KEEPALIVE
+extern "C"
+auto delphy_blob_set_sequence_get_nth_site_site(
+    Delphy_context& /*ctx*/,
+    const Blob_set_sequence& blob_set_sequence,
+    int n)
+    -> Site_index {
+  return blob_set_sequence.sites.at(n).site;
+}
+
+EMSCRIPTEN_KEEPALIVE
+extern "C"
+auto delphy_blob_set_sequence_get_nth_site_ref_state(
+    Delphy_context& /*ctx*/,
+    const Blob_set_sequence& blob_set_sequence,
+    int n)
+    -> Real_seq_letter {
+  return blob_set_sequence.sites.at(n).ref_state;
+}
+
+// Bitmask of the states taken by some blob in the set at this site: A = 1, C = 2, G = 4, T = 8 (a `Seq_letter`, which
+// is not the same encoding as `Real_seq_letter`)
+EMSCRIPTEN_KEEPALIVE
+extern "C"
+auto delphy_blob_set_sequence_get_nth_site_states(
+    Delphy_context& /*ctx*/,
+    const Blob_set_sequence& blob_set_sequence,
+    int n)
+    -> Seq_letter {
+  return blob_set_sequence.sites.at(n).states;
 }
 
 
