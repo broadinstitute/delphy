@@ -3,6 +3,7 @@
 #include <tuple>
 
 #include "absl/container/flat_hash_map.h"
+#include "absl/container/flat_hash_set.h"
 #include "absl/log/initialize.h"
 #include "SDL.h"
 #include "SDL_ttf.h"
@@ -93,6 +94,14 @@ auto color_3d(double r, double g, double b) -> void {
 
 auto draw_line(double x1, double y1, double x2, double y2) -> void {
   SDL_RenderDrawLine(sdl_renderer, px(x1), py(y1), px(x2), py(y2));
+}
+
+// Line about 3 pixels wide (one pixel on either side of the line, both horizontally and vertically)
+auto draw_thick_line(double x1, double y1, double x2, double y2) -> void {
+  for (auto o = -1; o <= 1; ++o) {
+    SDL_RenderDrawLine(sdl_renderer, px(x1) + o, py(y1), px(x2) + o, py(y2));
+    SDL_RenderDrawLine(sdl_renderer, px(x1), py(y1) + o, px(x2), py(y2) + o);
+  }
 }
 
 auto draw_rect(double x1, double y1, double x2, double y2) -> void {
@@ -623,6 +632,11 @@ struct Blob_view_node : public Nary_node {
   double y = 0.0;                 // Vertical position
   std::array<double, 3> color{};  // Derived from the blob's fingerprint (so equal sequences get equal colors)
   bool is_pseudoroot = false;     // Pseudoroot of a summary blob tree (stands for several blobs, has no fingerprint)
+
+  // Blob tree views only (see `mark_blob_view_posterior()`); the defaults make the blob look ordinary
+  double support = 1.0;           // Posterior support of the blob's fingerprint
+  bool is_rooty = false;          // Fingerprint is one of the rooty blobs (root support adds up to the threshold)
+  bool is_in_mst = false;         // Pseudoroot blob: in the MST that joins the rooty blobs and the root blob
 };
 
 // A tree of blobs ready to draw.  Blob indices are those of the blob tree (or summary blob tree) that the view was
@@ -646,6 +660,20 @@ enum class Blob_x_axis { time, depth };
 static Blob_view blob_view;          // Blob tree of the current posterior tree
 static Blob_view summary_blob_view;  // Summary blob tree (empty if no posterior trees have been aggregated yet)
 static Blob_support_aggregator blob_support_aggregator;
+
+// Thresholds for the posterior support of blobs and for the root support of rooty blobs
+static constexpr double k_posterior_support_threshold = 0.99;
+static constexpr double k_root_support_threshold = 0.95;
+
+// The start time of a blob (see `blob_start_time()`) depends on the posterior tree it's in, so summed start times are
+// accumulated by fingerprint, alongside the posterior supports, to show mean start times.  (A fingerprint that occurs in
+// several blobs of the same blob tree contributes all of them, which is fine for a mean.)
+struct Blob_start_time_stats {
+  double sum = 0.0;
+  int count = 0;
+};
+static absl::flat_hash_map<Blob_fingerprint, Blob_start_time_stats> blob_start_time_stats;
+
 static bool show_blob_tree = true;  // Shows or hides both the blob tree panel and the summary blob tree panel
 static auto blob_x_axis = Blob_x_axis::time;
 
@@ -688,6 +716,29 @@ static auto blob_start_time(const Phylo_tree& tree, const Blob_node& blob) -> do
     t_lo = std::min(t_lo, tree.at_parent_of(branch).t);
   }
   return t_lo;
+}
+
+// Add the blob tree of `tree` as a new posterior sample to the posterior supports and the mean start times
+static auto accumulate_blob_tree(const Phylo_tree& tree, const Blob_tree& blob_tree) -> void {
+  blob_support_aggregator.add_blob_tree(blob_tree);
+  for (const auto& blob : index_order_traversal(blob_tree)) {
+    const auto& b = blob_tree.at(blob);
+    auto& stats = blob_start_time_stats[b.fingerprint];
+    stats.sum += blob_start_time(tree, b);
+    ++stats.count;
+  }
+}
+
+static auto reset_blob_posterior() -> void {
+  blob_support_aggregator = Blob_support_aggregator{};
+  blob_start_time_stats.clear();
+}
+
+// Mean start time over all the posterior samples where the blob's fingerprint was seen, or the blob's own start time in
+// `tree` (which `blob` belongs to) if it has not been seen in any
+static auto mean_blob_start_time(const Phylo_tree& tree, const Blob_node& blob) -> double {
+  auto it = blob_start_time_stats.find(blob.fingerprint);
+  return (it != blob_start_time_stats.end()) ? it->second.sum / it->second.count : blob_start_time(tree, blob);
 }
 
 // Fingerprints are good hashes, so any 3 of their bytes make a good color (keeping away from white)
@@ -801,17 +852,17 @@ static auto make_summary_blob_view(
     node.children = sb.children;
     node.fingerprint = summary_blob_tree.fingerprint_of(summary_blob);
     if (summary_blob == summary_blob_tree.root) {
-      // The pseudoroot stands for all of the pseudoroot blobs: it starts when the earliest one does, and is drawn in
-      // black, since it has no fingerprint
+      // The pseudoroot stands for all of the pseudoroot blobs: it starts when the earliest one does (on average), and
+      // is drawn in black, since it has no fingerprint
       node.is_pseudoroot = true;
       node.t_lo = std::numeric_limits<double>::max();
       for (const auto& blob : summary_blob_tree.pseudoroot_blobs) {
-        node.t_lo = std::min(node.t_lo, blob_start_time(tree, topology_tree.at(blob)));
+        node.t_lo = std::min(node.t_lo, mean_blob_start_time(tree, topology_tree.at(blob)));
         blob_2_summary_blob[blob] = summary_blob;
       }
       node.color = {0.0, 0.0, 0.0};
     } else {
-      node.t_lo = blob_start_time(tree, topology_tree.at(sb.blob));
+      node.t_lo = mean_blob_start_time(tree, topology_tree.at(sb.blob));
       node.color = blob_color(node.fingerprint);
       blob_2_summary_blob[sb.blob] = summary_blob;
     }
@@ -828,6 +879,26 @@ static auto make_summary_blob_view(
   return view;
 }
 
+// Fill in the posterior information of a view of `blob_tree` (see `Blob_view_node`): the support of each blob's
+// fingerprint, which blobs are rooty, and which blobs are in the MST (the pseudoroot blobs of `summary_blob_tree`, which
+// was derived with `blob_tree` as its topology tree)
+static auto mark_blob_view_posterior(
+    Blob_view& view,
+    const Blob_tree& blob_tree,
+    const Summary_blob_tree& summary_blob_tree)
+    -> void {
+  const auto rooty_list = blob_support_aggregator.rooty_blob_fingerprints(k_root_support_threshold);
+  const auto rooty_fingerprints = absl::flat_hash_set<Blob_fingerprint>(rooty_list.begin(), rooty_list.end());
+  for (const auto& blob : index_order_traversal(blob_tree)) {
+    const auto fingerprint = blob_tree.at(blob).fingerprint;
+    view.at(blob).support = blob_support_aggregator.posterior_support_of(fingerprint);
+    view.at(blob).is_rooty = rooty_fingerprints.contains(fingerprint);
+  }
+  for (const auto& blob : summary_blob_tree.pseudoroot_blobs) {
+    view.at(blob).is_in_mst = true;
+  }
+}
+
 // Refresh the views that the blob tree panels show from the current posterior tree.  If `new_posterior_sample`, the
 // current tree is a new posterior tree (a new MCC snapshot) to be added to the posterior supports.
 static auto refresh_blob_views(bool new_posterior_sample) -> void {
@@ -840,14 +911,16 @@ static auto refresh_blob_views(bool new_posterior_sample) -> void {
   blob_view = make_blob_view(tree, blob_tree, blob_watermarks);
 
   if (new_posterior_sample) {
-    blob_support_aggregator.add_blob_tree(blob_tree);
+    accumulate_blob_tree(tree, blob_tree);
   }
 
   // The current blob tree donates the topology.  (There is nothing to summarize before the first posterior tree is
   // aggregated.)
   if (blob_support_aggregator.num_blob_trees > 0) {
-    const auto summary_blob_tree = derive_summary_blob_tree(blob_support_aggregator, blob_tree);
+    const auto summary_blob_tree = derive_summary_blob_tree(
+        blob_support_aggregator, blob_tree, k_posterior_support_threshold, k_root_support_threshold);
     assert_tree_integrity(summary_blob_tree);
+    mark_blob_view_posterior(blob_view, blob_tree, summary_blob_tree);
     summary_blob_view = make_summary_blob_view(tree, blob_tree, summary_blob_tree, summary_blob_watermarks);
   } else {
     summary_blob_view = Blob_view{};
@@ -874,23 +947,60 @@ static auto render_blob_view(const Blob_view& view, const Blob_depth_watermarks&
               x_for(t_max_scale_bar), 0.03);
   }
 
-  // Straight lines from each blob to its parent
-  for (const auto& blob : index_order_traversal(view)) {
-    if (blob == view.root) { continue; }
+  // Blobs with low support (and the lines above and below them) are faded, except for the blobs of the MST and the
+  // rooty blobs, which are highlighted instead (see below): the donor's root blob usually has low support, but is
+  // still the most important blob to see.
+  auto is_faded = [&](const Blob_view_node& node) {
+    return node.support < k_posterior_support_threshold && not node.is_in_mst && not node.is_rooty;
+  };
+  auto is_mst_line = [&](const Blob_view_node& node, const Blob_view_node& parent_node) {
+    return node.is_in_mst && parent_node.is_in_mst;
+  };
 
-    const auto& node = view.at(blob);
-    const auto& parent_node = view.at(node.parent);
-    draw_line(blob_x(parent_node, watermarks), parent_node.y, blob_x(node, watermarks), node.y);
+  // Straight lines from each blob to its parent: ordinary lines first, then the lines of the MST on top of them, drawn
+  // thick
+  for (const auto mst_pass : {false, true}) {
+    for (const auto& blob : index_order_traversal(view)) {
+      if (blob == view.root) { continue; }
+
+      const auto& node = view.at(blob);
+      const auto& parent_node = view.at(node.parent);
+      if (is_mst_line(node, parent_node) != mst_pass) { continue; }
+
+      if (mst_pass) {
+        color_3d(0.0, 0.0, 0.0);
+      } else if (is_faded(node) || is_faded(parent_node)) {
+        color_3d(0.85, 0.85, 0.85);
+      } else {
+        color_3d(0.0, 0.0, 0.0);
+      }
+      (mst_pass ? draw_thick_line : draw_line)(
+          blob_x(parent_node, watermarks), parent_node.y, blob_x(node, watermarks), node.y);
+    }
   }
 
   // Blobs are filled circles of the same size (shrinking only if leaf blobs are so crowded that they'd overlap),
-  // with colors derived from their fingerprints
+  // with colors derived from their fingerprints (blended towards white if faded).  Blobs in the MST have a black ring
+  // around them, and rooty blobs a bigger one, with a white gap.
   auto leaf_spacing_in_px = blob_leaf_spacing(view) * std::abs(dy);
   auto radius_in_px = std::clamp(0.45 * leaf_spacing_in_px, 1.5, 4.0);
   for (const auto& blob : index_order_traversal(view)) {
     const auto& node = view.at(blob);
-    color_3d(node.color[0], node.color[1], node.color[2]);
-    fill_circle(blob_x(node, watermarks), node.y, node.is_pseudoroot ? 1.8 * radius_in_px : radius_in_px);
+    const auto x = blob_x(node, watermarks);
+    const auto radius = node.is_pseudoroot ? 1.8 * radius_in_px : radius_in_px;
+    if (node.is_rooty) {
+      color_3d(0.0, 0.0, 0.0);
+      fill_circle(x, node.y, radius + 3.0);
+      color_3d(1.0, 1.0, 1.0);
+      fill_circle(x, node.y, radius + 1.5);
+    } else if (node.is_in_mst) {
+      color_3d(0.0, 0.0, 0.0);
+      fill_circle(x, node.y, radius + 1.5);
+    }
+    constexpr auto k_fade = 0.25;  // Fraction of the color that is kept when faded
+    auto channel = [&](double c) { return is_faded(node) ? 1.0 - k_fade * (1.0 - c) : c; };
+    color_3d(channel(node.color[0]), channel(node.color[1]), channel(node.color[2]));
+    fill_circle(x, node.y, radius);
   }
 }
 
@@ -1088,16 +1198,16 @@ static auto print_stats_line() -> void {
 static auto clear_tree_snapshots() -> void {
   tree_snapshots.clear();
   mcc_tree = {};
-  blob_support_aggregator = Blob_support_aggregator{};
+  reset_blob_posterior();
   summary_blob_view = Blob_view{};
 }
 
-// Accumulate the posterior supports of blobs from scratch from the current snapshots, e.g., to catch up on the
-// snapshots taken while the summary blob tree panel was hidden
+// Accumulate the posterior supports and mean start times of blobs from scratch from the current snapshots, e.g., to
+// catch up on the snapshots taken while the summary blob tree panel was hidden
 static auto rebuild_blob_support_aggregator() -> void {
-  blob_support_aggregator = Blob_support_aggregator{};
+  reset_blob_posterior();
   for (const auto& snapshot : tree_snapshots) {
-    blob_support_aggregator.add_blob_tree(derive_blob_tree(*snapshot));
+    accumulate_blob_tree(*snapshot, derive_blob_tree(*snapshot));
   }
 }
 
