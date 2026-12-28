@@ -3,9 +3,12 @@
 #include <gtest/gtest.h>
 #include <gmock/gmock.h>
 
+#include <algorithm>
 #include <cmath>
 #include <limits>
 #include <random>
+#include <tuple>
+#include <vector>
 
 #include "safe_gamma_math.h"
 
@@ -261,6 +264,112 @@ TEST(SafeGammaMathTest, PromoteDoubleRegression) {
 #endif
   // safe_gamma_q uses promote_double<false> and works on all platforms
   EXPECT_NEAR(safe_gamma_q(271.4, 6601.0), 0.0, 1e-12);
+}
+
+// Independent reference for the upper tail: log of the Gamma(a) mass on [x_min, x_max] by Simpson's rule on the
+// integrand scaled by its value at x_min, up to x_min + 400. The omitted tail is negligible here.
+namespace {
+auto reference_log_tail(double a, double x_min, double x_max) -> double {
+  auto top = std::min(x_max, x_min + 400.0);
+  auto n = 400000;
+  auto h = (top - x_min) / n;
+  auto g = [&](double y) { return std::exp((a - 1.0) * std::log(y / x_min) - (y - x_min)); };
+  auto sum = g(x_min) + g(top);
+  for (auto i = 1; i != n; ++i) { sum += (i % 2 == 1 ? 4.0 : 2.0) * g(x_min + i * h); }
+  return std::log(sum * h / 3.0) + (a - 1.0) * std::log(x_min) - x_min - std::lgamma(a);
+}
+}  // namespace
+
+TEST(SafeGammaMathTest, LogGammaIntegralInUpperTailMatchesBoostWhereRepresentable) {
+  for (auto [a, x_min, x_max] : {std::tuple{5.0, 30.0, 60.0}, std::tuple{128.2, 300.0, 3000.0},
+                                 std::tuple{1.8, 10.0, 1e9}, std::tuple{40.0, 150.0, 151.0}}) {
+    auto expected = std::log(safe_gamma_q(a, x_min) - safe_gamma_q(a, x_max));
+    EXPECT_NEAR(log_gamma_integral_in_upper_tail(a, x_min, x_max), expected, 1e-10 * std::abs(expected))
+        << "a=" << a << " x_min=" << x_min << " x_max=" << x_max;
+  }
+}
+
+// For Gamma(1, 1), the log mass is -lo + log(1 - exp(lo - hi)). This reference is valid even when
+// the platform flushes subnormal probabilities to zero.
+TEST(SafeGammaMathTest, LogGammaIntegralInUpperTailMatchesClosedFormThroughTheSubnormalBand) {
+  constexpr auto hi = 15624.0;
+  for (auto lo : {100.0, 500.0, 700.0, 740.0, 744.0, 745.0, 745.5, 746.0, 1000.0, 2000.0}) {
+    SCOPED_TRACE(lo);
+    auto expected = -lo + std::log(-std::expm1(lo - hi));
+    EXPECT_NEAR(log_gamma_integral_in_upper_tail(1.0, lo, hi), expected, 1e-12 * std::abs(expected));
+  }
+  // Check the normal and underflow regimes without requiring a particular rounding error at lo = 745.
+  EXPECT_NEAR(safe_log_gamma_integral(1.0, 700.0, hi), -700.0, 1e-12 * 700.0);
+  EXPECT_LT(safe_log_gamma_integral(1.0, 745.0, hi), std::log(std::numeric_limits<double>::min()));
+  EXPECT_TRUE(std::isinf(safe_log_gamma_integral(1.0, 746.0, hi)));
+}
+
+TEST(SafeGammaMathTest, LogGammaIntegralInUpperTailIsFiniteWhereQUnderflows) {
+  for (auto [a, x_min, x_max] : {std::tuple{5.0, 1000.0, 2000.0}, std::tuple{128.2, 2650.0, 55640.0},
+                                 std::tuple{1.8, 4000.0, 1e6}, std::tuple{128.2, 2650.0, 2650.5}}) {
+    ASSERT_TRUE(std::isinf(safe_log_gamma_integral(a, x_min, x_max)));
+    auto expected = reference_log_tail(a, x_min, x_max);
+    auto actual = log_gamma_integral_in_upper_tail(a, x_min, x_max);
+    EXPECT_TRUE(std::isfinite(actual));
+    EXPECT_NEAR(actual, expected, 1e-8 * std::abs(expected)) << "a=" << a << " x_min=" << x_min;
+  }
+}
+
+// Where Q(alpha, beta lo) underflows, inverse-CDF sampling has no range to draw from; the samples the tangent
+// rejection sampler draws instead follow the truncated density: the empirical distribution function at several
+// points against the reference integral, within 4.5 binomial standard deviations
+TEST(SafeGammaMathTest, SafeSampleTruncatedGammaFarInTheUpperTail) {
+  auto bitgen = std::mt19937{7};
+  for (auto [alpha, beta, lo, hi] : {std::tuple{128.2, 0.5, 5300.0, 111280.0}, std::tuple{1.8, 2.0, 2000.0, 2001.0},
+                                     std::tuple{5.0, 1.0, 1000.0, std::numeric_limits<double>::infinity()}}) {
+    SCOPED_TRACE(alpha);
+    ASSERT_EQ(safe_gamma_q(alpha, beta * lo), 0.0);
+    constexpr auto n = 40000;
+    auto samples = std::vector<double>{};
+    for (auto i = 0; i != n; ++i) {
+      auto x = safe_sample_truncated_gamma(alpha, beta, lo, hi, bitgen);
+      ASSERT_GE(x, lo);
+      ASSERT_LE(x, hi);
+      samples.push_back(x);
+    }
+    auto total = reference_log_tail(alpha, beta * lo, beta * hi);
+    for (auto d : {0.1, 0.5, 1.0, 2.0, 4.0}) {
+      auto cut = lo + d / beta;
+      if (not (cut < hi)) { continue; }
+      auto p = std::exp(reference_log_tail(alpha, beta * lo, beta * cut) - total);
+      auto below = std::ranges::count_if(samples, [&](double x) { return x <= cut; });
+      EXPECT_NEAR(static_cast<double>(below) / n, p, 4.5 * std::sqrt(p * (1 - p) / n) + 1e-12) << "cut " << cut;
+    }
+  }
+}
+
+// These probabilities fall in the subnormal range. Some platforms round them to zero.
+// The first case comes from an above-root proposal on a tree spanning tens of millions of days.
+TEST(SafeGammaMathTest, SafeSampleTruncatedGammaWhereQIsSubnormal) {
+  auto bitgen = std::mt19937{13};
+  for (auto [alpha, beta, y_lo, hi] : {std::tuple{1123.4, 8.5114384661191339e-05, 2944.85, 770402524.05101836},
+                                       std::tuple{50.0, 1.0, 899.5, 950.0}}) {
+    SCOPED_TRACE(alpha);
+    auto lo = y_lo / beta;
+    auto Q = safe_gamma_q(alpha, beta * lo);
+    ASSERT_GE(Q, 0.0);
+    ASSERT_LT(Q, std::numeric_limits<double>::min());
+    constexpr auto n = 40000;
+    auto samples = std::vector<double>{};
+    for (auto i = 0; i != n; ++i) {
+      auto x = safe_sample_truncated_gamma(alpha, beta, lo, hi, bitgen);
+      ASSERT_GE(x, lo);
+      ASSERT_LE(x, hi);
+      samples.push_back(x);
+    }
+    auto total = reference_log_tail(alpha, beta * lo, beta * hi);
+    for (auto d : {0.1, 0.5, 1.0, 2.0, 4.0}) {
+      auto cut = lo + d / beta;
+      auto p = std::exp(reference_log_tail(alpha, beta * lo, beta * cut) - total);
+      auto below = std::ranges::count_if(samples, [&](double x) { return x <= cut; });
+      EXPECT_NEAR(static_cast<double>(below) / n, p, 4.5 * std::sqrt(p * (1 - p) / n) + 1e-12) << "cut " << cut;
+    }
+  }
 }
 
 }  // namespace delphy

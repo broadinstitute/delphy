@@ -3,6 +3,7 @@
 #ifndef DELPHY_SAFE_GAMMA_MATH_H_
 #define DELPHY_SAFE_GAMMA_MATH_H_
 
+#include <algorithm>
 #include <cmath>
 #include <iostream>
 #include <limits>
@@ -76,6 +77,45 @@ inline auto safe_gamma_q_inv(double a, double Q) -> double {
   return result;
 }
 
+namespace internal {
+
+// log Q(a, x) for x > a + 1, from the continued fraction of Gamma(a, x) (modified Lentz), without underflow:
+//   Gamma(a, x) = e^{-x} x^a / (x + 1 - a - 1 (1 - a) / (x + 3 - a - 2 (2 - a) / (x + 5 - a - ...)))
+inline auto log_gamma_q_continued_fraction(double a, double x) -> double {
+  CHECK_GT(x, a + 1.0) << "log_gamma_q_continued_fraction: needs x > a + 1, got a=" << a << ", x=" << x;
+  constexpr auto tiny = 1e-300;
+  auto b = x + 1.0 - a;
+  auto c = 1.0 / tiny;
+  auto d = 1.0 / b;
+  auto h = d;
+  for (auto i = 1; i < 10000; ++i) {
+    auto an = -i * (i - a);
+    b += 2.0;
+    d = an * d + b;
+    if (std::abs(d) < tiny) { d = tiny; }
+    c = b + an / c;
+    if (std::abs(c) < tiny) { c = tiny; }
+    d = 1.0 / d;
+    auto delta = d * c;
+    h *= delta;
+    if (std::abs(delta - 1.0) < 1e-16) { break; }
+  }
+  return -x + a * std::log(x) - std::lgamma(a) + std::log(h);
+}
+
+}  // namespace internal
+
+// Returns log(Q(a, x_min) - Q(a, x_max)) for x_min > a + 1 in log space, so that it stays finite where Q(a, x_min)
+// underflows (where safe_log_gamma_integral returns -inf).
+inline auto log_gamma_integral_in_upper_tail(double a, double x_min, double x_max) -> double {
+  CHECK_LT(x_min, x_max) << "log_gamma_integral_in_upper_tail: x_min must be < x_max, got "
+                          << x_min << " >= " << x_max;
+  auto log_q_hi = internal::log_gamma_q_continued_fraction(a, x_min);
+  if (std::isinf(x_max)) { return log_q_hi; }
+  auto log_q_lo = internal::log_gamma_q_continued_fraction(a, x_max);
+  return log_q_hi + std::log1p(-std::exp(log_q_lo - log_q_hi));
+}
+
 // Returns log(P(x_min < X < x_max)) where X ~ Gamma(shape=a, rate=1).
 // This is log(Q(a, x_min) - Q(a, x_max)).
 // Requires x_min < x_max (otherwise the result is -infinity or invalid).
@@ -103,6 +143,10 @@ inline auto safe_log_gamma_integral(double a, double x_min, double x_max) -> dou
 //     - Then Y = Q^{-1}(alpha, Q) ~ Gamma(alpha, 1) truncated to [y_lo, y_hi]
 //     - Return X = Y / beta
 //
+// Far in the upper tail, where Q(alpha, beta*lo) is no longer a normal double and cannot be inverted, the draw
+// is made by rejection under the tangent of the log density, which bounds it from above only for alpha >= 1.
+// For 0 < alpha < 1 that far out this function still aborts on the degenerate range below, as before.
+//
 // We use `IntervalOpenClosed` for Q to avoid Q = Q_lo ≈ 0 (when hi is
 // large or infinite), which would make `gamma_q_inv` return `inf`.  At
 // the upper end, Q = Q_hi is safe since `gamma_q_inv(a, Q_hi)` returns
@@ -120,6 +164,24 @@ inline auto safe_sample_truncated_gamma(
   // Q is decreasing, so Q_hi = Q(y_lo) > Q_lo = Q(y_hi)
   auto Q_hi = safe_gamma_q(alpha, y_lo);
   auto Q_lo = safe_gamma_q(alpha, y_hi);
+
+  if (not (Q_hi >= std::numeric_limits<double>::min()) && alpha >= 1.0 && y_lo > alpha + 1.0) {
+    // Far in the upper tail Q(alpha, y_lo) underflows and cannot be inverted (a subnormal Q has also lost most of
+    // its significant bits).  There the log density g(y) = (alpha - 1) log y - y is concave and decreasing, so its
+    // tangent at y_lo bounds it from above: draw y - y_lo from the exponential distribution of rate
+    // 1 - (alpha - 1) / y_lo truncated to [0, y_hi - y_lo] and accept with probability
+    // exp(g(y) - g(y_lo) - g'(y_lo) (y - y_lo)).
+    auto rate = 1.0 - (alpha - 1.0) / y_lo;
+    auto width = y_hi - y_lo;
+    auto mass = -std::expm1(-rate * width);  // 1 when y_hi is infinite
+    while (true) {
+      auto u = absl::Uniform(absl::IntervalOpenOpen, bitgen, 0.0, 1.0);
+      auto y = y_lo - std::log1p(-u * mass) / rate;
+      auto log_accept = (alpha - 1.0) * (std::log(y / y_lo) - (y - y_lo) / y_lo);
+      auto v = absl::Uniform(absl::IntervalOpenOpen, bitgen, 0.0, 1.0);
+      if (std::log(v) < log_accept) { return std::clamp(y / beta, lo, hi); }
+    }
+  }
 
   CHECK_LT(Q_lo, Q_hi) << "safe_sample_truncated_gamma: Q range is degenerate: "
                        << "Q_lo=" << Q_lo << " >= Q_hi=" << Q_hi;

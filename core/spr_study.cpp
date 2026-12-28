@@ -1,5 +1,7 @@
 #include "spr_study.h"
 
+#include <cmath>
+#include <limits>
 #include <numbers>
 
 #include "safe_gamma_math.h"
@@ -223,6 +225,22 @@ auto Spr_study_builder::remove_regions_in_Xs_future() -> void {
   std::erase_if(result, [](const auto& region) { return region.branch == -1; });
 }
 
+namespace {
+
+// log of the Gamma(a) mass on [x_min, x_max]: as safe_log_gamma_integral, but evaluated in log space once the
+// mass is no longer a normal double, so that a region far in the upper tail keeps a finite and accurate weight
+// and density.  A subnormal mass has lost most of its significant bits -- the difference of two subnormal Q
+// values can be wrong by tens of percent -- and below about 1e-324 it underflows to zero.
+auto log_root_region_integral(double a, double x_min, double x_max) -> double {
+  auto result = safe_log_gamma_integral(a, x_min, x_max);
+  if (x_min > a + 1.0 && not (std::exp(result) >= std::numeric_limits<double>::min())) {
+    result = log_gamma_integral_in_upper_tail(a, x_min, x_max);
+  }
+  return result;
+}
+
+}  // namespace
+
 Spr_study::Spr_study(
     Spr_study_builder&& builder,  // candidate regions moved to study, hence require explicit move context
     double lambda_X,
@@ -365,7 +383,7 @@ Spr_study::Spr_study(
             -std::numbers::ln2
             + f*m*std::log(mu / (3 * lambda_X * f))
             + std::lgamma(f*m + 1)
-            + safe_log_gamma_integral(f*m + 1, x_min, x_max);
+            + log_root_region_integral(f*m + 1, x_min, x_max);
       }
     }
   }
@@ -541,8 +559,11 @@ auto Spr_study::log_alpha_in_region(int region_idx, double t) const -> double {
           f*m * std::log(lambda_X*f*s) +
           -lambda_X*f*s +
           -std::lgamma(f*m+1)
-          -safe_log_gamma_integral(f*m+1, x_min, x_max);
-      CHECK(not std::isnan(result)) << "log_alpha_in_region result is nan";
+          -log_root_region_integral(f*m+1, x_min, x_max);
+      CHECK(not std::isnan(result)) << "log_alpha_in_region result is nan (log_p_region " << log_p_region
+                                    << ", lambda_X " << lambda_X << ", f " << f << ", m " << m << ", s " << s
+                                    << ", s_min " << s_min << ", s_max " << s_max << ", t " << t << ", t_X " << t_X
+                                    << ", t_S " << t_S << ")";
       return result;
     }
   }
