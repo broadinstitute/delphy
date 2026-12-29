@@ -7,6 +7,7 @@ add_executable(tests
   coalescent_tests.cpp
   dates_tests.cpp
   distributions_tests.cpp
+  evo_subst_model_tests.cpp
   generic_tree_prober_tests.cpp
   interval_set_tests.cpp
   io_tests.cpp
