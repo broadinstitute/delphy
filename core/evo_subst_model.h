@@ -117,9 +117,8 @@ struct Subst_model {
   // the frequency mode is `equal` while the frequencies are not exactly (1/4, 1/4, 1/4, 1/4).  It
   // also rejects parameters that pass those checks one at a time but cannot be used together: a
   // model that validates has a rate matrix whose off-diagonal entries are all finite and strictly
-  // positive, and whose mean substitution rate is one to within 1e-9.  Strictly positive matters as
-  // much as finite: an off-diagonal that the normalization has rounded to zero makes the chain
-  // reducible, so its transition probabilities no longer approach the frequencies the model declares.
+  // positive, and whose mean substitution rate is one to within 1e-9.  A zero off-diagonal
+  // rate removes a direct transition and can make the chain reducible.
   auto validate() const -> void;
 };
 

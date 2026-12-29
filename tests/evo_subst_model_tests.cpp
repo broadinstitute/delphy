@@ -486,26 +486,20 @@ TEST(Subst_model_test, extreme_but_representable_frequencies_are_still_accepted)
   EXPECT_NEAR(two_large_mean, 1.0, 1e-15);
 }
 
-// The family {eps, big, eps, eps, eps, 1} with uniform frequencies: the scale factor is
-// c = (big + 1 + 4 eps) / 8 and the smallest normalized entry is 2 eps / (big + 1 + 4 eps), so the
-// ratio big/eps is what decides whether that entry is representable, not the size of either rate.
+// For uniform frequencies and {eps, big, eps, eps, eps, 1}, c = (big + 1 + 4 eps) / 8.
+// Each exchangeability of size eps gives a rate of 2 eps / (big + 1 + 4 eps).
 auto model_with_exchangeability_ratio(double eps, double big) -> Subst_model {
   return make_model("012345", {eps, big, eps, eps, eps, 1.0}, {0.25, 0.25, 0.25, 0.25});
 }
 
 TEST(Subst_model_test, exchangeabilities_too_extreme_for_the_normalization_are_refused) {
-  // Grouping 012345 with uniform frequencies and these class rates passes every per-parameter check,
-  // and the mean substitution rate still comes out at exactly one, because the normalization makes it
-  // one however the rate is distributed among the entries: here the single A-G pair carries all of
-  // it.  What the normalization does to the rest is round it away.  The scale factor is
-  // c = pi^T r pi = 1.25e299, so s_GT = 1 gives 2e-300 and survives, while the five
-  // exchangeabilities of 1e-100 give 2e-401 and underflow to exactly zero.
+  // Here c = 1.25e299.  The four exchangeabilities of 1e-100 each give two rates of
+  // about 2e-401, which round to zero.  The A-G and G-T rates remain positive.
   auto underflowing = make_model("012345", {1e-100, 1e300, 1e-100, 1e-100, 1e-100, 1.0},
                                  {0.25, 0.25, 0.25, 0.25});
   auto evo = underflowing.derive_site_evo_model();
 
-  // Eight of the twelve off-diagonals are zero, so C is both absorbing and unreachable and A is cut
-  // off from T; what is left is {A, G} exchanging at rate 2 with T hanging off G at 2e-300.
+  // C is isolated.  A and T can still communicate through G.
   auto zeros = std::vector<std::string>{};
   for (auto a : k_all_real_seq_letters) {
     for (auto b : k_all_real_seq_letters) {
@@ -516,14 +510,13 @@ TEST(Subst_model_test, exchangeabilities_too_extreme_for_the_normalization_are_r
   }
   EXPECT_THAT(zeros, testing::ElementsAre("AC", "AT", "CA", "CG", "CT", "GC", "TA", "TC"));
 
-  // Neither of the other two guarantees of validate() is violated, which is why this needs a check of
-  // its own: every rate is finite, and the mean rate is one to the last bit rather than to 1e-9.
+  // The mean still rounds to one.
   auto [worst, mean] = worst_rate_and_mean(underflowing);
   EXPECT_TRUE(std::isfinite(worst));
   EXPECT_EQ(mean, 1.0);
 
-  // The consequence: the transition probabilities out of C stay at (0, 1, 0, 0) however long the
-  // branch, instead of approaching the stationary vector this model declares.
+  // The uniform distribution remains stationary by symmetry, but is no longer unique.
+  // Starting in C, the process stays there at every time.
   for (auto t : {1.0, 1e6, 1e12}) {
     auto p = transition_matrix(evo, t);
     EXPECT_NEAR(static_cast<double>(p[index_of(C)][index_of(C)]), 1.0, 1e-12) << t;
@@ -543,13 +536,11 @@ TEST(Subst_model_test, exchangeabilities_too_extreme_for_the_normalization_are_r
                 testing::HasSubstr("only the ratios of the exchangeabilities matter"));
   }
 
-  // The boundary, measured on the family above: a ratio of 1e323 between the largest and the smallest
-  // exchangeability still gives a representable rate of 2e-323, and 1e324 does not.
+  // For these parameters the smaller rates are representable in the first case only.
   EXPECT_NO_THROW(model_with_exchangeability_ratio(1e-100, 1e223).validate());
   EXPECT_THROW(model_with_exchangeability_ratio(1e-100, 1e224).validate(), std::invalid_argument);
 
-  // The same two ratios with both exchangeabilities moved a hundred decades down: the boundary
-  // travels with the ratio, which is why a bound on either rate on its own would be the wrong check.
+  // Repeat with smaller values of eps and big, keeping the G-T rate fixed at one.
   EXPECT_NO_THROW(model_with_exchangeability_ratio(1e-200, 1e123).validate());
   EXPECT_THROW(model_with_exchangeability_ratio(1e-200, 1e124).validate(), std::invalid_argument);
 }
@@ -605,7 +596,7 @@ TEST(Subst_model_test, subnormal_but_nonzero_rates_are_still_accepted) {
   EXPECT_LT(smallest, std::numeric_limits<double>::min());  // subnormal, and still accepted
   EXPECT_GT(smallest, 0.0);
 
-  // The last ratio of exchangeabilities whose smallest rate is the smallest subnormal double of all.
+  // This example rounds to the smallest positive subnormal double.
   auto edge = model_with_exchangeability_ratio(1e-100, 6e223);
   EXPECT_NO_THROW(edge.validate());
   auto edge_evo = edge.derive_site_evo_model();
