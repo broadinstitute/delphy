@@ -10,6 +10,7 @@ add_library(delphy_core
   delphy_output.cpp
   evo_hky.cpp
   evo_model.cpp
+  evo_subst_model.cpp
   generic_tree_prober.cpp
   incremental_mcc_tree.cpp
   io.cpp
