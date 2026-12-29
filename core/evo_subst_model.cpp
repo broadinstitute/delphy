@@ -264,30 +264,59 @@ auto Subst_model::validate() const -> void {
 
   // The checks above constrain the parameters one at a time, which is not enough to guarantee that
   // the model can be used.  The mean rate normalization divides every exchangeability by
-  // c = pi^T r pi, a sum of products of two frequencies, so frequencies skewed far enough towards
-  // one state shrink c until the quotient r_ab / c overflows: that happens at c = r_ab / 1.8e308,
-  // around 5.6e-309 for an exchangeability of one, while c itself is still perfectly representable.
+  // c = pi^T r pi, a sum of products of two frequencies, and the quotient r_ab / c leaves the
+  // representable range at either end:
+  //
+  //   - Frequencies skewed far enough towards one state shrink c until r_ab / c overflows: that
+  //     happens at c = r_ab / 1.8e308, around 5.6e-309 for an exchangeability of one, while c itself
+  //     is still perfectly representable.
+  //   - Exchangeabilities that span a wide enough range inflate c against the smallest of them until
+  //     r_ab / c underflows to exactly zero, which costs the model a transition rather than making it
+  //     infinite.  An off-diagonal of zero is not a slow substitution: a state whose whole row is zero
+  //     is absorbing, one whose whole column is zero is unreachable, and the chain the likelihood
+  //     then uses is reducible, so its transition probabilities cannot approach the pi this model
+  //     declares.  The mean rate check below cannot see it, because the normalization makes the mean
+  //     rate exactly one however the mass is distributed among the entries: grouping 012345 with
+  //     uniform frequencies and class rates {1e-100, 1e300, 1e-100, 1e-100, 1e-100, 1} carries the
+  //     whole mean rate of one on the single A-G pair and leaves eight off-diagonals at zero.
+  //
   // Deriving the matrix here is what makes the guarantee this function advertises hold for every
-  // vector that passes: the rates are all finite and the mean substitution rate is one, to the same
-  // tolerance this function already applies to the sum of the frequencies.
+  // parameter vector that passes: every off-diagonal rate is finite and strictly positive, and the
+  // mean substitution rate is one, to the same tolerance this function already applies to the sum of
+  // the frequencies.
   //
   // The bound this gives is the representability of the rate matrix and nothing tighter.  A lower
   // bound on each frequency would be simpler but would reject usable models, because what matters is
   // c and not any single frequency: frequencies (0.5, 0.5, 1e-322, 1e-322) keep c at about 0.5 and
   // give an ordinary matrix, while (1 - 1e-10, 1e-320, 1e-320, 1e-320) do not.  Measured on the
   // latter family, the largest rate still representable is 1.7e308 at a smallest frequency of
-  // 1e-309; one step further, at 5e-310, the rates overflow.
+  // 1e-309; one step further, at 5e-310, the rates overflow.  A bound on the exchangeabilities would
+  // be just as wrong, since only their ratios matter: measured on the family
+  // {eps, big, eps, eps, eps, 1} with uniform frequencies, the smallest rate is still representable
+  // at a ratio big/eps of 1e323 and reaches zero at about 6.5e323, wherever eps itself sits.
   auto evo = derive_site_evo_model();
   for (auto a : k_all_real_seq_letters) {
     for (auto b : k_all_real_seq_letters) {
-      if (a != b && not std::isfinite(evo.q_ab[a][b])) {
+      // A positive test rather than a negated one, so that a zero of either sign and a NaN are both
+      // caught here rather than reaching the mean rate check.
+      if (a != b && not (evo.q_ab[a][b] > 0.0 && std::isfinite(evo.q_ab[a][b]))) {
         auto smallest = pi_a[a];
         for (auto x : k_all_real_seq_letters) { smallest = std::min(smallest, pi_a[x]); }
+        auto smallest_s = exchangeability(0);
+        auto largest_s = exchangeability(0);
+        for (auto i = 1; i != k_num_exchangeabilities; ++i) {
+          smallest_s = std::min(smallest_s, exchangeability(i));
+          largest_s = std::max(largest_s, exchangeability(i));
+        }
         throw std::invalid_argument(absl::StrFormat(
-            "The rate from %c to %c of the model code %s works out to %g: the stationary frequencies "
-            "are too extreme for the mean rate normalization, whose scale factor pi^T r pi no longer "
-            "divides the exchangeabilities into a representable rate.  The smallest frequency is %g",
-            to_char(a), to_char(b), grouping.code(), evo.q_ab[a][b], smallest));
+            "The rate from %c to %c of the model code %s works out to %g, which is not a finite "
+            "positive number: the parameters are too extreme for the mean rate normalization, whose "
+            "scale factor pi^T r pi no longer divides the exchangeabilities into a representable "
+            "rate.  The smallest frequency is %g, and the exchangeabilities run from %g to %g; only "
+            "the ratios of the exchangeabilities matter, so restate them on a scale a double can "
+            "hold",
+            to_char(a), to_char(b), grouping.code(), evo.q_ab[a][b], smallest, smallest_s,
+            largest_s));
       }
     }
   }
