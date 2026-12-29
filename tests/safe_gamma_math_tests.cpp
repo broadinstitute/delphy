@@ -3,9 +3,12 @@
 #include <gtest/gtest.h>
 #include <gmock/gmock.h>
 
+#include <algorithm>
 #include <cmath>
 #include <limits>
 #include <random>
+#include <tuple>
+#include <vector>
 
 #include "safe_gamma_math.h"
 
@@ -261,6 +264,217 @@ TEST(SafeGammaMathTest, PromoteDoubleRegression) {
 #endif
   // safe_gamma_q uses promote_double<false> and works on all platforms
   EXPECT_NEAR(safe_gamma_q(271.4, 6601.0), 0.0, 1e-12);
+}
+
+// Independent reference for the upper tail: log of the Gamma(a) mass on [x_min, x_max] by Simpson's rule on the
+// integrand scaled by its value at x_min, up to x_min + 400. The omitted tail is negligible here.
+namespace {
+auto reference_log_tail(double a, double x_min, double x_max) -> double {
+  auto top = std::min(x_max, x_min + 400.0);
+  auto n = 400000;
+  auto h = (top - x_min) / n;
+  auto g = [&](double y) { return std::exp((a - 1.0) * std::log(y / x_min) - (y - x_min)); };
+  auto sum = g(x_min) + g(top);
+  for (auto i = 1; i != n; ++i) { sum += (i % 2 == 1 ? 4.0 : 2.0) * g(x_min + i * h); }
+  return std::log(sum * h / 3.0) + (a - 1.0) * std::log(x_min) - x_min - std::lgamma(a);
+}
+}  // namespace
+
+TEST(SafeGammaMathTest, LogGammaIntegralInUpperTailMatchesBoostWhereRepresentable) {
+  for (auto [a, x_min, x_max] : {std::tuple{5.0, 30.0, 60.0}, std::tuple{128.2, 300.0, 3000.0},
+                                 std::tuple{1.8, 10.0, 1e9}, std::tuple{40.0, 150.0, 151.0}}) {
+    auto expected = std::log(safe_gamma_q(a, x_min) - safe_gamma_q(a, x_max));
+    EXPECT_NEAR(log_gamma_integral_in_upper_tail(a, x_min, x_max), expected, 1e-10 * std::abs(expected))
+        << "a=" << a << " x_min=" << x_min << " x_max=" << x_max;
+  }
+}
+
+// For Gamma(1, 1), the log mass is -lo + log(1 - exp(lo - hi)). This reference is valid even when
+// the platform flushes subnormal probabilities to zero.
+TEST(SafeGammaMathTest, LogGammaIntegralInUpperTailMatchesClosedFormThroughTheSubnormalBand) {
+  constexpr auto hi = 15624.0;
+  for (auto lo : {100.0, 500.0, 700.0, 740.0, 744.0, 745.0, 745.5, 746.0, 1000.0, 2000.0}) {
+    SCOPED_TRACE(lo);
+    auto expected = -lo + std::log(-std::expm1(lo - hi));
+    EXPECT_NEAR(log_gamma_integral_in_upper_tail(1.0, lo, hi), expected, 1e-12 * std::abs(expected));
+  }
+  // Check the normal and underflow regimes without requiring a particular rounding error at lo = 745.
+  EXPECT_NEAR(safe_log_gamma_integral(1.0, 700.0, hi), -700.0, 1e-12 * 700.0);
+  EXPECT_LT(safe_log_gamma_integral(1.0, 745.0, hi), std::log(std::numeric_limits<double>::min()));
+  EXPECT_TRUE(std::isinf(safe_log_gamma_integral(1.0, 746.0, hi)));
+}
+
+TEST(SafeGammaMathTest, LogGammaIntegralInUpperTailIsFiniteWhereQUnderflows) {
+  for (auto [a, x_min, x_max] : {std::tuple{5.0, 1000.0, 2000.0}, std::tuple{128.2, 2650.0, 55640.0},
+                                 std::tuple{1.8, 4000.0, 1e6}, std::tuple{128.2, 2650.0, 2650.5}}) {
+    ASSERT_TRUE(std::isinf(safe_log_gamma_integral(a, x_min, x_max)));
+    auto expected = reference_log_tail(a, x_min, x_max);
+    auto actual = log_gamma_integral_in_upper_tail(a, x_min, x_max);
+    EXPECT_TRUE(std::isfinite(actual));
+    EXPECT_NEAR(actual, expected, 1e-8 * std::abs(expected)) << "a=" << a << " x_min=" << x_min;
+  }
+}
+
+// Where Q(alpha, beta lo) underflows, inverse-CDF sampling has no range to draw from; the samples the tangent
+// rejection sampler draws instead follow the truncated density: the empirical distribution function at several
+// points against the reference integral, within 4.5 binomial standard deviations
+TEST(SafeGammaMathTest, SafeSampleTruncatedGammaFarInTheUpperTail) {
+  auto bitgen = std::mt19937{7};
+  for (auto [alpha, beta, lo, hi] : {std::tuple{128.2, 0.5, 5300.0, 111280.0}, std::tuple{1.8, 2.0, 2000.0, 2001.0},
+                                     std::tuple{5.0, 1.0, 1000.0, std::numeric_limits<double>::infinity()}}) {
+    SCOPED_TRACE(alpha);
+    ASSERT_EQ(safe_gamma_q(alpha, beta * lo), 0.0);
+    constexpr auto n = 40000;
+    auto samples = std::vector<double>{};
+    for (auto i = 0; i != n; ++i) {
+      auto x = safe_sample_truncated_gamma(alpha, beta, lo, hi, bitgen);
+      ASSERT_GE(x, lo);
+      ASSERT_LE(x, hi);
+      samples.push_back(x);
+    }
+    auto total = reference_log_tail(alpha, beta * lo, beta * hi);
+    for (auto d : {0.1, 0.5, 1.0, 2.0, 4.0}) {
+      auto cut = lo + d / beta;
+      if (not (cut < hi)) { continue; }
+      auto p = std::exp(reference_log_tail(alpha, beta * lo, beta * cut) - total);
+      auto below = std::ranges::count_if(samples, [&](double x) { return x <= cut; });
+      EXPECT_NEAR(static_cast<double>(below) / n, p, 4.5 * std::sqrt(p * (1 - p) / n) + 1e-12) << "cut " << cut;
+    }
+  }
+}
+
+// These probabilities fall in the subnormal range. Some platforms round them to zero.
+// The first case comes from an above-root proposal on a tree spanning tens of millions of days.
+TEST(SafeGammaMathTest, SafeSampleTruncatedGammaWhereQIsSubnormal) {
+  auto bitgen = std::mt19937{13};
+  for (auto [alpha, beta, y_lo, hi] : {std::tuple{1123.4, 8.5114384661191339e-05, 2944.85, 770402524.05101836},
+                                       std::tuple{50.0, 1.0, 899.5, 950.0}}) {
+    SCOPED_TRACE(alpha);
+    auto lo = y_lo / beta;
+    auto Q = safe_gamma_q(alpha, beta * lo);
+    ASSERT_GE(Q, 0.0);
+    ASSERT_LT(Q, std::numeric_limits<double>::min());
+    constexpr auto n = 40000;
+    auto samples = std::vector<double>{};
+    for (auto i = 0; i != n; ++i) {
+      auto x = safe_sample_truncated_gamma(alpha, beta, lo, hi, bitgen);
+      ASSERT_GE(x, lo);
+      ASSERT_LE(x, hi);
+      samples.push_back(x);
+    }
+    auto total = reference_log_tail(alpha, beta * lo, beta * hi);
+    for (auto d : {0.1, 0.5, 1.0, 2.0, 4.0}) {
+      auto cut = lo + d / beta;
+      auto p = std::exp(reference_log_tail(alpha, beta * lo, beta * cut) - total);
+      auto below = std::ranges::count_if(samples, [&](double x) { return x <= cut; });
+      EXPECT_NEAR(static_cast<double>(below) / n, p, 4.5 * std::sqrt(p * (1 - p) / n) + 1e-12) << "cut " << cut;
+    }
+  }
+}
+
+// log(Q(a, x_min) - Q(a, x_max)) on close bounds, against 100-digit references computed outside the build
+// (mpmath, exact double inputs).  Two bounds a few ulps apart drive the ratio Q(a, x_max) / Q(a, x_min) to
+// within the rounding error of the two logs it is assembled from, so subtracting them keeps no correct digits:
+// before these cases were handled by integrating the scaled density, the first row returned -inf and the rows
+// with a = 10000 returned nan.
+//
+// The tolerance of each row is 16 eps (x_min + |a log x_min| + |lgamma(a)|), the rounding floor of the log
+// density (a - 1) log x - x - lgamma(a) at that magnitude.  No method that assembles the result from those
+// terms in double precision can do better.
+struct Tail_mass_case {
+  double a;
+  double x_min;
+  double x_max;
+  double expected;
+  double tolerance;
+};
+
+TEST(SafeGammaMathTest, LogGammaIntegralInUpperTailOnCloseBounds) {
+  for (auto [a, x_min, x_max, expected, tolerance] : std::vector<Tail_mass_case>{
+      // adjacent floating-point endpoints
+      {1123.4, 2944.85, 2944.8500000000004, -772.64537864901354, 6.64e-11},
+      {1.0, 744.0, 744.00000000000011, -773.80532876407767, 2.67e-12},
+      {1.0, 745.0, 745.00000000000011, -774.80532876407767, 2.67e-12},
+      {5.0, 1000.0, 1000.0000000000001, -1005.3523614784971, 3.69e-12},
+      {128.2, 2650.0, 2650.0000000000005, -2168.3118054974902, 1.48e-11},
+      {10000.0, 10100.0, 10100.000000000002, -33.063498893536313, 6.55e-10},
+      {3.5, 60.0, 60.000000000000007, -83.543029683109253, 2.68e-13},
+      {40.0, 1.0e6, 1000000.0000000001, -999590.70070545853, 3.56e-09},
+      {1000.0, 1.0e6, 1000000.0000000001, -992126.39923276135, 3.62e-09},
+      // a few ulps apart
+      {1123.4, 2944.85, 2944.8500000000013, -771.54676636034571, 6.64e-11},
+      {128.2, 2650.0, 2650.0000000000077, -2165.4785921534376, 1.48e-11},
+      {10000.0, 10100.0, 10100.000000000015, -30.984057351856539, 6.55e-10},
+      // small relative widths
+      {1123.4, 2944.85, 2944.8500000002941, -766.17303235460349, 6.64e-11},
+      {1123.4, 2944.85, 2944.8500029448501, -756.96179777672364, 6.64e-11},
+      {5.0, 1000.0, 1000.0000000010001, -996.27019544574239, 3.69e-12},
+      {10000.0, 10100.0, 10100.000101, -15.23114940147194, 6.55e-10},
+      {40.0, 1.0e6, 1000000.0000010001, -999581.6422355359, 3.56e-09},
+      // wide enough for the difference of the two logs to be trustworthy
+      {128.2, 2650.0, 2650.5, -2140.8144960364252, 1.48e-11},
+      {128.2, 2650.0, 55640.0, -2139.8436008193171, 1.48e-11},
+      {5.0, 30.0, 60.0, -19.435604408047972, 1.78e-13}}) {
+    SCOPED_TRACE(testing::Message() << "a=" << a << " x_min=" << x_min << " x_max=" << x_max);
+    auto actual = log_gamma_integral_in_upper_tail(a, x_min, x_max);
+    ASSERT_TRUE(std::isfinite(actual));
+    EXPECT_NEAR(actual, expected, tolerance);
+  }
+}
+
+// The reported case on its own: adjacent bounds whose mass the direct difference of two Q values cannot see.
+TEST(SafeGammaMathTest, LogGammaIntegralInUpperTailOnAdjacentBoundsWhereTheQDifferenceIsZero) {
+  constexpr auto a = 1123.4;
+  constexpr auto x_min = 2944.85;
+  auto x_max = std::nextafter(x_min, std::numeric_limits<double>::infinity());
+  ASSERT_GT(x_max, x_min);
+  ASSERT_EQ(x_max - x_min, 4.5474735088646412e-13);
+  ASSERT_TRUE(std::isinf(safe_log_gamma_integral(a, x_min, x_max)));
+  EXPECT_NEAR(log_gamma_integral_in_upper_tail(a, x_min, x_max), -772.64537864901354, 6.64e-11);
+}
+
+// Across the switch between the two expressions there must be no jump: these pairs straddle it (the ratio
+// log Q(a, x_min) - log Q(a, x_max) is 0.98 and 1.02), so the two are evaluated by different expressions, and
+// both land on their 100-digit reference within the rounding floor of the log density.
+TEST(SafeGammaMathTest, LogGammaIntegralInUpperTailIsContinuousAcrossTheCrossover) {
+  for (auto [a, x_min, x_max, expected, tolerance] : std::vector<Tail_mass_case>{
+      {1123.4, 2944.85, 2946.432761332931, -744.21730690840775, 6.64e-11},
+      {1123.4, 2944.85, 2946.4973527393772, -744.19402252606642, 6.64e-11},
+      {5.0, 1000.0, 1000.9839298447096, -976.01353022843273, 3.69e-12},
+      {5.0, 1000.0, 1001.0240901642247, -975.9902458460914, 3.69e-12},
+      {128.2, 2650.0, 2651.0293811391316, -2140.314102330648, 1.48e-11},
+      {128.2, 2650.0, 2651.0713962681803, -2140.2908179483065, 1.48e-11},
+      {10000.0, 10100.0, 10156.336108276419, -2.3115483961544063, 6.55e-10},
+      {10000.0, 10100.0, 10158.35981975225, -2.2882640138130497, 6.55e-10}}) {
+    SCOPED_TRACE(testing::Message() << "a=" << a << " x_min=" << x_min << " x_max=" << x_max);
+    EXPECT_NEAR(log_gamma_integral_in_upper_tail(a, x_min, x_max), expected, tolerance);
+  }
+  // The mass can only grow with x_max, including where the expression changes.
+  for (auto [a, x_min] : {std::tuple{1123.4, 2944.85}, std::tuple{5.0, 1000.0}, std::tuple{10000.0, 10100.0}}) {
+    SCOPED_TRACE(testing::Message() << "a=" << a << " x_min=" << x_min);
+    auto previous = -std::numeric_limits<double>::infinity();
+    for (auto i = 0; i != 2000; ++i) {
+      auto x_max = x_min * (1.0 + 1e-6 * (i + 1));
+      auto actual = log_gamma_integral_in_upper_tail(a, x_min, x_max);
+      ASSERT_TRUE(std::isfinite(actual)) << "x_max " << x_max;
+      ASSERT_GE(actual, previous) << "x_max " << x_max;
+      previous = actual;
+    }
+  }
+}
+
+// An infinite upper bound is the whole tail: log Q(a, x_min).
+TEST(SafeGammaMathTest, LogGammaIntegralInUpperTailWithInfiniteUpperBound) {
+  constexpr auto inf = std::numeric_limits<double>::infinity();
+  for (auto [a, x_min, expected] : {std::tuple{1123.4, 2944.85, -743.7468053970772},
+                                    std::tuple{128.2, 2650.0, -2139.8436008193171},
+                                    std::tuple{5.0, 1000.0, -975.54302871710206},
+                                    std::tuple{1.8, 4000.0, -3993.2934764449965}}) {
+    SCOPED_TRACE(testing::Message() << "a=" << a << " x_min=" << x_min);
+    auto actual = log_gamma_integral_in_upper_tail(a, x_min, inf);
+    EXPECT_EQ(actual, internal::log_gamma_q_continued_fraction(a, x_min));
+    EXPECT_NEAR(actual, expected, 1e-9);
+  }
 }
 
 }  // namespace delphy
