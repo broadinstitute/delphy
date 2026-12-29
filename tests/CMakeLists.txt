@@ -11,6 +11,7 @@ add_executable(tests
   interval_set_tests.cpp
   io_tests.cpp
   missation_map_tests.cpp
+  newick_tests.cpp
   no_bit_gen_tests.cpp
   phylo_tree_calc_tests.cpp
   phylo_tree_tests.cpp
