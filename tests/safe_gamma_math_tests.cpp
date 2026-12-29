@@ -372,4 +372,109 @@ TEST(SafeGammaMathTest, SafeSampleTruncatedGammaWhereQIsSubnormal) {
   }
 }
 
+// log(Q(a, x_min) - Q(a, x_max)) on close bounds, against 100-digit references computed outside the build
+// (mpmath, exact double inputs).  Two bounds a few ulps apart drive the ratio Q(a, x_max) / Q(a, x_min) to
+// within the rounding error of the two logs it is assembled from, so subtracting them keeps no correct digits:
+// before these cases were handled by integrating the scaled density, the first row returned -inf and the rows
+// with a = 10000 returned nan.
+//
+// The tolerance of each row is 16 eps (x_min + |a log x_min| + |lgamma(a)|), the rounding floor of the log
+// density (a - 1) log x - x - lgamma(a) at that magnitude.  No method that assembles the result from those
+// terms in double precision can do better.
+struct Tail_mass_case {
+  double a;
+  double x_min;
+  double x_max;
+  double expected;
+  double tolerance;
+};
+
+TEST(SafeGammaMathTest, LogGammaIntegralInUpperTailOnCloseBounds) {
+  for (auto [a, x_min, x_max, expected, tolerance] : std::vector<Tail_mass_case>{
+      // adjacent floating-point endpoints
+      {1123.4, 2944.85, 2944.8500000000004, -772.64537864901354, 6.64e-11},
+      {1.0, 744.0, 744.00000000000011, -773.80532876407767, 2.67e-12},
+      {1.0, 745.0, 745.00000000000011, -774.80532876407767, 2.67e-12},
+      {5.0, 1000.0, 1000.0000000000001, -1005.3523614784971, 3.69e-12},
+      {128.2, 2650.0, 2650.0000000000005, -2168.3118054974902, 1.48e-11},
+      {10000.0, 10100.0, 10100.000000000002, -33.063498893536313, 6.55e-10},
+      {3.5, 60.0, 60.000000000000007, -83.543029683109253, 2.68e-13},
+      {40.0, 1.0e6, 1000000.0000000001, -999590.70070545853, 3.56e-09},
+      {1000.0, 1.0e6, 1000000.0000000001, -992126.39923276135, 3.62e-09},
+      // a few ulps apart
+      {1123.4, 2944.85, 2944.8500000000013, -771.54676636034571, 6.64e-11},
+      {128.2, 2650.0, 2650.0000000000077, -2165.4785921534376, 1.48e-11},
+      {10000.0, 10100.0, 10100.000000000015, -30.984057351856539, 6.55e-10},
+      // small relative widths
+      {1123.4, 2944.85, 2944.8500000002941, -766.17303235460349, 6.64e-11},
+      {1123.4, 2944.85, 2944.8500029448501, -756.96179777672364, 6.64e-11},
+      {5.0, 1000.0, 1000.0000000010001, -996.27019544574239, 3.69e-12},
+      {10000.0, 10100.0, 10100.000101, -15.23114940147194, 6.55e-10},
+      {40.0, 1.0e6, 1000000.0000010001, -999581.6422355359, 3.56e-09},
+      // wide enough for the difference of the two logs to be trustworthy
+      {128.2, 2650.0, 2650.5, -2140.8144960364252, 1.48e-11},
+      {128.2, 2650.0, 55640.0, -2139.8436008193171, 1.48e-11},
+      {5.0, 30.0, 60.0, -19.435604408047972, 1.78e-13}}) {
+    SCOPED_TRACE(testing::Message() << "a=" << a << " x_min=" << x_min << " x_max=" << x_max);
+    auto actual = log_gamma_integral_in_upper_tail(a, x_min, x_max);
+    ASSERT_TRUE(std::isfinite(actual));
+    EXPECT_NEAR(actual, expected, tolerance);
+  }
+}
+
+// The reported case on its own: adjacent bounds whose mass the direct difference of two Q values cannot see.
+TEST(SafeGammaMathTest, LogGammaIntegralInUpperTailOnAdjacentBoundsWhereTheQDifferenceIsZero) {
+  constexpr auto a = 1123.4;
+  constexpr auto x_min = 2944.85;
+  auto x_max = std::nextafter(x_min, std::numeric_limits<double>::infinity());
+  ASSERT_GT(x_max, x_min);
+  ASSERT_EQ(x_max - x_min, 4.5474735088646412e-13);
+  ASSERT_TRUE(std::isinf(safe_log_gamma_integral(a, x_min, x_max)));
+  EXPECT_NEAR(log_gamma_integral_in_upper_tail(a, x_min, x_max), -772.64537864901354, 6.64e-11);
+}
+
+// Across the switch between the two expressions there must be no jump: these pairs straddle it (the ratio
+// log Q(a, x_min) - log Q(a, x_max) is 0.98 and 1.02), so the two are evaluated by different expressions, and
+// both land on their 100-digit reference within the rounding floor of the log density.
+TEST(SafeGammaMathTest, LogGammaIntegralInUpperTailIsContinuousAcrossTheCrossover) {
+  for (auto [a, x_min, x_max, expected, tolerance] : std::vector<Tail_mass_case>{
+      {1123.4, 2944.85, 2946.432761332931, -744.21730690840775, 6.64e-11},
+      {1123.4, 2944.85, 2946.4973527393772, -744.19402252606642, 6.64e-11},
+      {5.0, 1000.0, 1000.9839298447096, -976.01353022843273, 3.69e-12},
+      {5.0, 1000.0, 1001.0240901642247, -975.9902458460914, 3.69e-12},
+      {128.2, 2650.0, 2651.0293811391316, -2140.314102330648, 1.48e-11},
+      {128.2, 2650.0, 2651.0713962681803, -2140.2908179483065, 1.48e-11},
+      {10000.0, 10100.0, 10156.336108276419, -2.3115483961544063, 6.55e-10},
+      {10000.0, 10100.0, 10158.35981975225, -2.2882640138130497, 6.55e-10}}) {
+    SCOPED_TRACE(testing::Message() << "a=" << a << " x_min=" << x_min << " x_max=" << x_max);
+    EXPECT_NEAR(log_gamma_integral_in_upper_tail(a, x_min, x_max), expected, tolerance);
+  }
+  // The mass can only grow with x_max, including where the expression changes.
+  for (auto [a, x_min] : {std::tuple{1123.4, 2944.85}, std::tuple{5.0, 1000.0}, std::tuple{10000.0, 10100.0}}) {
+    SCOPED_TRACE(testing::Message() << "a=" << a << " x_min=" << x_min);
+    auto previous = -std::numeric_limits<double>::infinity();
+    for (auto i = 0; i != 2000; ++i) {
+      auto x_max = x_min * (1.0 + 1e-6 * (i + 1));
+      auto actual = log_gamma_integral_in_upper_tail(a, x_min, x_max);
+      ASSERT_TRUE(std::isfinite(actual)) << "x_max " << x_max;
+      ASSERT_GE(actual, previous) << "x_max " << x_max;
+      previous = actual;
+    }
+  }
+}
+
+// An infinite upper bound is the whole tail: log Q(a, x_min).
+TEST(SafeGammaMathTest, LogGammaIntegralInUpperTailWithInfiniteUpperBound) {
+  constexpr auto inf = std::numeric_limits<double>::infinity();
+  for (auto [a, x_min, expected] : {std::tuple{1123.4, 2944.85, -743.7468053970772},
+                                    std::tuple{128.2, 2650.0, -2139.8436008193171},
+                                    std::tuple{5.0, 1000.0, -975.54302871710206},
+                                    std::tuple{1.8, 4000.0, -3993.2934764449965}}) {
+    SCOPED_TRACE(testing::Message() << "a=" << a << " x_min=" << x_min);
+    auto actual = log_gamma_integral_in_upper_tail(a, x_min, inf);
+    EXPECT_EQ(actual, internal::log_gamma_q_continued_fraction(a, x_min));
+    EXPECT_NEAR(actual, expected, 1e-9);
+  }
+}
+
 }  // namespace delphy

@@ -4,8 +4,10 @@
 #define DELPHY_SAFE_GAMMA_MATH_H_
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <iostream>
+#include <iterator>
 #include <limits>
 
 #include "absl/log/check.h"
@@ -103,16 +105,62 @@ inline auto log_gamma_q_continued_fraction(double a, double x) -> double {
   return -x + a * std::log(x) - std::lgamma(a) + std::log(h);
 }
 
+// Nodes and weights of the 10-point Gauss-Legendre rule, mapped from [-1, 1] to [0, 1].
+inline constexpr auto k_gauss_legendre_nodes = std::array<double, 10>{
+    0.01304673574141414,  0.067468316655507745, 0.1602952158504878,  0.2833023029353764,
+    0.42556283050918439,  0.57443716949081561,  0.7166976970646236,  0.8397047841495122,
+    0.93253168334449226,  0.98695326425858586};
+inline constexpr auto k_gauss_legendre_weights = std::array<double, 10>{
+    0.033335672154344069, 0.074725674575290297, 0.10954318125799102, 0.13463335965499818,
+    0.14776211235737644,  0.14776211235737644,  0.13463335965499818, 0.10954318125799102,
+    0.074725674575290297, 0.033335672154344069};
+
+// log of the Gamma(a) mass on [x_min, x_max] from the log density g(x) = (a - 1) log x - x - lgamma(a), as
+//   g(x_min) + log(int_{x_min}^{x_max} e^{g(x) - g(x_min)} dx),
+// which never forms the difference of two nearly equal logs.  For x_min > a - 1, g decreases, so the integrand
+// falls monotonically from 1 and the quadrature is well scaled.  The rule works in the offset u = x - x_min,
+// which is exact for close bounds, and evaluates g(x) - g(x_min) as (a - 1) log1p(u / x_min) - u, which keeps
+// its relative accuracy as u -> 0.
+//
+// Accuracy: the integrand is e^{-v(u)} with v increasing from 0 to D = g(x_min) - g(x_max), so the 10-point
+// rule's error is governed by D alone.  Measured against a 100-digit reference it sits at the rounding floor of
+// g itself for D <= 8 and only degrades past D ~ 10.  The caller below enters here only when
+// log Q(a, x_min) - log Q(a, x_max) < 1, and D stays within 1.2 of that difference over a >= 0.001, so D <= 1.2
+// here -- a factor of ~7 inside the accurate range.
+inline auto log_gamma_integral_by_quadrature(double a, double x_min, double x_max) -> double {
+  auto width = x_max - x_min;
+  auto sum = 0.0;
+  for (auto i = 0; i != std::ssize(k_gauss_legendre_nodes); ++i) {
+    auto u = width * k_gauss_legendre_nodes[i];
+    sum += k_gauss_legendre_weights[i] * std::exp((a - 1.0) * std::log1p(u / x_min) - u);
+  }
+  return (a - 1.0) * std::log(x_min) - x_min - std::lgamma(a) + std::log(width * sum);
+}
+
 }  // namespace internal
 
 // Returns log(Q(a, x_min) - Q(a, x_max)) for x_min > a + 1 in log space, so that it stays finite where Q(a, x_min)
 // underflows (where safe_log_gamma_integral returns -inf).
+//
+// Q(a, x_min) - Q(a, x_max) = Q(a, x_min) (1 - e^{-r}) with r = log Q(a, x_min) - log Q(a, x_max).  Each of those
+// two logs is assembled from terms of magnitude up to max(x, a log x, lgamma(a)), so each carries an absolute
+// error of a few eps times that magnitude: for a = 1123.4 and x = 2944.85 about 4e-12, which is 25 times one ulp
+// of the log itself.  Close bounds leave r below that error, and the difference then has no correct digits: at
+// x_max = nextafter(x_min) the true r is 2.8e-13, the two logs round to the same double, and the factor
+// (1 - e^{-r}) comes out as zero, so the result is -inf for a mass whose log is -772.6.  Rounding the other way
+// gives r < 0 and a nan.  No rearrangement of the difference recovers r, because r is already lost in the two
+// rounded logs, so the difference is used only where no cancellation is left in it (r >= 1); below that the mass
+// is integrated from the scaled density instead.  At r = 1 both expressions sit on the same rounding floor, so
+// the two agree to a few ulps and the result is continuous across the switch.
 inline auto log_gamma_integral_in_upper_tail(double a, double x_min, double x_max) -> double {
   CHECK_LT(x_min, x_max) << "log_gamma_integral_in_upper_tail: x_min must be < x_max, got "
                           << x_min << " >= " << x_max;
   auto log_q_hi = internal::log_gamma_q_continued_fraction(a, x_min);
   if (std::isinf(x_max)) { return log_q_hi; }
   auto log_q_lo = internal::log_gamma_q_continued_fraction(a, x_max);
+  if (not (log_q_hi - log_q_lo >= 1.0)) {
+    return internal::log_gamma_integral_by_quadrature(a, x_min, x_max);
+  }
   return log_q_hi + std::log1p(-std::exp(log_q_lo - log_q_hi));
 }
 
