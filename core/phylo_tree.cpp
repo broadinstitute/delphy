@@ -1,5 +1,7 @@
 #include "phylo_tree.h"
 
+#include <limits>
+
 #include "sequence_overlay.h"
 #include "phylo_tree_calc.h"
 #include "spr_study.h"
@@ -110,6 +112,22 @@ auto assert_missation_consistency(const Phylo_tree& tree, bool force) -> void {
   }
 }
 
+// Node times are doubles, while the bounds `t_min` and `t_max` that constrain them are floats (see
+// Phylo_node).  Run::repartition freezes an inner node into a "tip" of a subrun's tree by storing
+// that node's double time in both of its bounds, and rounding a double to a float displaces it by
+// up to half a float ulp.  Half an ulp is 4e-6 days at pathogen time scales (|t| = 74 days), but it
+// grows with |t|: 0.03125 days for |t| in [2^19, 2^20) days, 0.125 days for |t| in [2^21, 2^22)
+// days.  Such a frozen bound hence ends up on the wrong side of the very time it was derived from,
+// by more than the fixed 1e-2 day tolerance of the comparisons below.
+//
+// A time outside its bounds is legal exactly when the bound is the float that the time rounds to,
+// which is what this tests.  Enlarging the fixed tolerance instead would let a time cross a whole
+// representable float at deep dates, and would hide genuine violations of the bound.
+static auto rounds_to_time_bound(double t, float bound) -> bool {
+  constexpr auto limit = std::numeric_limits<float>::max();
+  return t >= -limit and t <= limit and static_cast<float>(t) == bound;
+}
+
 auto assert_phylo_tree_integrity(const Phylo_tree& tree, bool force) -> void {
   if (estd::is_debug_enabled || force) {
     assert_tree_integrity(tree, force);
@@ -119,8 +137,13 @@ auto assert_phylo_tree_integrity(const Phylo_tree& tree, bool force) -> void {
     
     for (const auto& node : pre_order_traversal(tree)) {
       
-      CHECK_LE(tree.at(node).t_min - 1e-2, tree.at(node).t + 1e-2);  // +/- 1e-2 = allow for roundoff (float<->double)
-      CHECK_LE(tree.at(node).t - 1e-2, tree.at(node).t_max + 1e-2);
+      // +/- 1e-2 = allow for roundoff (float<->double); see rounds_to_time_bound above for the
+      // exception that makes frozen bounds usable at deep time scales
+      const auto& n = tree.at(node);
+      CHECK(n.t_min - 1e-2 <= n.t + 1e-2 or rounds_to_time_bound(n.t, n.t_min))
+          << "Node " << node << " has time " << n.t << " below " << n.t_min;
+      CHECK(n.t - 1e-2 <= n.t_max + 1e-2 or rounds_to_time_bound(n.t, n.t_max))
+          << "Node " << node << " has time " << n.t << " above " << n.t_max;
       if (tree.at(node).is_inner_node()) {
         CHECK_EQ(tree.at(node).t_min, -std::numeric_limits<float>::max());
         CHECK_EQ(tree.at(node).t_max, +std::numeric_limits<float>::max());

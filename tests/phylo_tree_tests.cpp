@@ -767,4 +767,215 @@ TEST_F(Phylo_tree_complex_test, randomize_tree) {
   randomize_tree(tree, bitgen);
 }
 
+// Tip time bounds at deep time scales
+// ===================================
+//
+// Node times are doubles, tip time bounds are floats.  A frozen bound (t_min = t_max = fl(t), as
+// set by Run::repartition) can therefore sit on the wrong side of the time it came from, by half a
+// float ulp.  That displacement grows with |t|, so the check accepts an out-of-bound time exactly
+// when the time rounds back to the bound, rather than by widening its fixed 1e-2 day tolerance.
+// The numbers used below (all exact in binary floating point):
+//
+//   t (days)              fl(t)          fl(t) - t      float spacing at fl(t)   fixed tolerance
+//   --------------------------------------------------------------------------------------------
+//          74.3    74.30000305175781   +0.0000030518              0.0000076294              0.02
+//      400000.3          400000.3125   +0.0125000000              0.0312500000              0.02
+//   -737425.2875         -737425.3125  -0.0250000000              0.0625000000              0.02
+//   -3164847.942496824    -3164848.0   -0.0575031759              0.2500000000              0.02
+
+// Both tips start with the time bounds produced when a subrun freezes a node.
+auto make_dateable_tree(double t_tip, double root_offset) -> Phylo_tree {
+  auto tree = Phylo_tree{3};
+  const auto r = Node_index{0};
+  const auto a = Node_index{1};
+  const auto b = Node_index{2};
+
+  tree.root = r;
+  tree.ref_sequence = Real_sequence{rA};
+
+  tree.at(r).parent = k_no_node;
+  tree.at(r).children = {a, b};
+  tree.at(r).t_min = -std::numeric_limits<float>::max();
+  tree.at(r).t_max = +std::numeric_limits<float>::max();
+  tree.at(r).t = t_tip - root_offset;
+
+  for (const auto& tip : {a, b}) {
+    tree.at(tip).parent = r;
+    tree.at(tip).children = {};
+    tree.at(tip).t = t_tip;
+    tree.at(tip).t_min = static_cast<float>(t_tip);
+    tree.at(tip).t_max = static_cast<float>(t_tip);
+  }
+
+  return tree;
+}
+
+TEST(Phylo_tree_time_bounds_test, recent_slack_is_not_enlarged) {
+  auto tree = make_dateable_tree(74.0, 10.0);
+  tree.at(1).t = 74.019999;
+  assert_phylo_tree_integrity(tree, true);
+  tree.at(1).t = 74.020001;
+  EXPECT_DEATH(assert_phylo_tree_integrity(tree, true), "Check failed");
+  tree.at(1).t = 73.979999;
+  EXPECT_DEATH(assert_phylo_tree_integrity(tree, true), "Check failed");
+}
+
+TEST(Phylo_tree_time_bounds_test, adjacent_floats_outside_the_old_tolerance_are_rejected) {
+  auto tree = make_dateable_tree(400000.0, 10.0);
+  // At this magnitude floats are 0.03125 days apart.
+  tree.at(1).t = 400000.03125;
+  EXPECT_DEATH(assert_phylo_tree_integrity(tree, true), "Check failed");
+  tree.at(1).t = 399999.96875;
+  EXPECT_DEATH(assert_phylo_tree_integrity(tree, true), "Check failed");
+}
+
+TEST(Phylo_tree_time_bounds_test, rounding_is_directional_at_a_power_of_two) {
+  auto tree = make_dateable_tree(1048576.0, 10.0);
+  // The upper spacing is 0.125, the lower spacing 0.0625.
+  tree.at(1).t += 0.05;
+  ASSERT_EQ(static_cast<float>(tree.at(1).t), tree.at(1).t_max);
+  assert_phylo_tree_integrity(tree, true);
+  tree.at(1).t = 1048576.0 - 0.05;
+  ASSERT_NE(static_cast<float>(tree.at(1).t), tree.at(1).t_min);
+  EXPECT_DEATH(assert_phylo_tree_integrity(tree, true), "Check failed");
+}
+
+TEST(Phylo_tree_time_bounds_test, recent_tip_rounded_to_float_is_legal) {
+  // Control: pathogen-scale times were legal before this change and still are
+  auto tree = make_dateable_tree(74.3, 10.0);
+  EXPECT_DOUBLE_EQ(double{tree.at(1).t_min} - tree.at(1).t, 3.051757815342171e-06);
+  assert_phylo_tree_integrity(tree, true);
+}
+
+TEST(Phylo_tree_time_bounds_test, deep_tip_above_t_max_by_float_rounding_is_legal) {
+  // Observed in Run::repartition at a deep date: t_max = fl(t) < t
+  auto tree = make_dateable_tree(-3164847.942496824, 100.0);
+  EXPECT_DOUBLE_EQ(tree.at(1).t - double{tree.at(1).t_max}, 0.05750317592173815);
+  assert_phylo_tree_integrity(tree, true);
+}
+
+TEST(Phylo_tree_time_bounds_test, deep_tip_below_t_min_by_float_rounding_is_legal) {
+  // Same magnitude, opposite rounding direction: t_min = fl(t) > t
+  auto tree = make_dateable_tree(-3164848.057503176, 100.0);
+  EXPECT_DOUBLE_EQ(double{tree.at(1).t_min} - tree.at(1).t, 0.05750317592173815);
+  assert_phylo_tree_integrity(tree, true);
+}
+
+TEST(Phylo_tree_time_bounds_test, deep_positive_tip_below_t_min_by_float_rounding_is_legal) {
+  // Deep times in the other direction from the epoch round the same way
+  auto tree = make_dateable_tree(+3164847.942496824, 100.0);
+  EXPECT_DOUBLE_EQ(double{tree.at(1).t_min} - tree.at(1).t, 0.05750317592173815);
+  assert_phylo_tree_integrity(tree, true);
+}
+
+TEST(Phylo_tree_time_bounds_test, tip_rounded_to_float_just_under_the_spacing_change_is_legal) {
+  // |t| just below 2^19 days: rounding is 0.0125 days, which the fixed slack already covered
+  auto tree = make_dateable_tree(400000.3, 10.0);
+  EXPECT_DOUBLE_EQ(double{tree.at(1).t_min} - tree.at(1).t, 0.012500000011641532);
+  assert_phylo_tree_integrity(tree, true);
+}
+
+TEST(Phylo_tree_time_bounds_test, tip_rounded_to_float_just_over_the_spacing_change_is_legal) {
+  // |t| just above 2^19 days (year 1 CE): rounding is 0.025 days, beyond the fixed slack
+  auto tree = make_dateable_tree(-737425.2875, 10.0);
+  EXPECT_DOUBLE_EQ(tree.at(1).t - double{tree.at(1).t_max}, 0.025000000023283064);
+  assert_phylo_tree_integrity(tree, true);
+}
+
+TEST(Phylo_tree_time_bounds_test, deep_times_must_round_back_to_the_bound) {
+  auto tree = make_dateable_tree(-3164848.0, 100.0);
+  // The rounding midpoint is 0.125 days away on either side.
+  for (double sign : {-1.0, 1.0}) {
+    tree.at(1).t = -3164848.0 + sign * 0.124;
+    assert_phylo_tree_integrity(tree, true);
+    tree.at(1).t = -3164848.0 + sign * 0.126;
+    EXPECT_DEATH(assert_phylo_tree_integrity(tree, true), "Check failed");
+    tree.at(1).t = -3164848.0 + sign * 0.144;
+    EXPECT_DEATH(assert_phylo_tree_integrity(tree, true), "Check failed");
+    tree.at(1).t = -3164848.0 + sign * 0.146;
+    EXPECT_DEATH(assert_phylo_tree_integrity(tree, true), "Check failed");
+  }
+}
+
+TEST(Phylo_tree_time_bounds_test, midpoint_between_two_floats_follows_round_to_nearest_even) {
+  // -3164848 days has an even significand, so a time exactly 0.125 days away on either side ties
+  // back to the bound and is legal
+  auto even = make_dateable_tree(-3164848.0, 100.0);
+  for (double sign : {-1.0, 1.0}) {
+    even.at(1).t = -3164848.0 + sign * 0.125;
+    ASSERT_EQ(static_cast<float>(even.at(1).t), even.at(1).t_max);
+    assert_phylo_tree_integrity(even, true);
+  }
+
+  // -3164847.75 days has an odd significand, so the same ties go to the neighbouring float instead
+  auto odd = make_dateable_tree(-3164847.75, 100.0);
+  for (double sign : {-1.0, 1.0}) {
+    odd.at(1).t = -3164847.75 + sign * 0.125;
+    ASSERT_NE(static_cast<float>(odd.at(1).t), odd.at(1).t_max);
+    EXPECT_DEATH(assert_phylo_tree_integrity(odd, true), "Check failed");
+  }
+}
+
+TEST(Phylo_tree_time_bounds_test, non_finite_tip_time_is_reported) {
+  // A time that cannot be rounded to a float is never within its bounds
+  auto tree = make_dateable_tree(74.0, 10.0);
+  tree.at(1).t = std::numeric_limits<double>::quiet_NaN();
+  EXPECT_DEATH(assert_phylo_tree_integrity(tree, true), "Check failed");
+
+  tree.at(1).t = +std::numeric_limits<double>::infinity();
+  EXPECT_DEATH(assert_phylo_tree_integrity(tree, true), "Check failed");
+
+  tree.at(1).t = -std::numeric_limits<double>::infinity();
+  EXPECT_DEATH(assert_phylo_tree_integrity(tree, true), "Check failed");
+}
+
+TEST(Phylo_tree_time_bounds_test, non_finite_inner_node_time_is_reported) {
+  // Inner nodes carry the unbounded sentinels, which must not let a non-finite time through
+  for (double t : {std::numeric_limits<double>::quiet_NaN(),
+                   +std::numeric_limits<double>::infinity(),
+                   -std::numeric_limits<double>::infinity()}) {
+    auto tree = make_dateable_tree(74.0, 10.0);
+    tree.at(0).t = t;
+    EXPECT_DEATH(assert_phylo_tree_integrity(tree, true), "Check failed");
+  }
+}
+
+TEST(Phylo_tree_time_bounds_test, unbounded_inner_node_bounds_accept_any_finite_time) {
+  // The sentinels must not be narrowed by the rounding exception, and must not overflow
+  auto tree = make_dateable_tree(-3164848.0, 100.0);
+  ASSERT_EQ(tree.at(0).t_min, -std::numeric_limits<float>::max());
+  ASSERT_EQ(tree.at(0).t_max, +std::numeric_limits<float>::max());
+
+  tree.at(0).t = -1e30;
+  assert_phylo_tree_integrity(tree, true);
+
+  tree.at(0).t = -double{std::numeric_limits<float>::max()};
+  assert_phylo_tree_integrity(tree, true);
+}
+
+TEST(Phylo_tree_time_bounds_test, obvious_deep_violation_is_still_reported) {
+  auto tree = make_dateable_tree(-3164848.0, 100.0);
+  tree.at(1).t = -3164848.0 + 100.0;
+  EXPECT_DEATH(assert_phylo_tree_integrity(tree, true), "Check failed");
+
+  tree.at(1).t = -3164848.0 - 100.0;
+  EXPECT_DEATH(assert_phylo_tree_integrity(tree, true), "Check failed");
+}
+
+TEST(Phylo_tree_time_bounds_test, recent_violation_is_still_reported) {
+  // Control: the fixed slack is unchanged, so a 0.3-day violation at t = 74 days still fails
+  auto tree = make_dateable_tree(74.3, 10.0);
+  tree.at(1).t_min = 74.0f;
+  tree.at(1).t_max = 74.0f;
+  EXPECT_DEATH(assert_phylo_tree_integrity(tree, true), "Check failed");
+}
+
+TEST(Phylo_tree_time_bounds_test, deep_parent_child_inversion_is_still_reported) {
+  // Parent and child times are both doubles, so that check keeps its fixed slack: a child two days
+  // older than its parent is reported even at deep time scales
+  auto tree = make_dateable_tree(-3164848.0, 100.0);
+  tree.at(0).t = -3164846.0;
+  EXPECT_DEATH(assert_phylo_tree_integrity(tree, true), "Check failed");
+}
+
 }  // namespace delphy
