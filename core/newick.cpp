@@ -56,7 +56,7 @@ namespace delphy {
 //ATTRIBUTES     : '[&' .*? ']' ;  // before COMMENT to recognize "[&hello]" as an ATTRIBUTES instead of a COMMENT
 //COMMENT        : '[' .*? ']' -> skip ;
 //NUMBER         : [+-]? [0-9]+ ('.' [0-9]+)? ([eE] [+-]? [0-9]+)? ;
-//UNQUOTED_LABEL : (~[ \r\n\t()[\]':;,])+ ;  // Note: unlike spec, an unquoted label cannot begin with a digit
+//UNQUOTED_LABEL : (~[ \r\n\t()[\]':;,])+ ;  // Note: a NUMBER wins only when it spans a whole token
 //QUOTED_LABEL   : '\'' ([^'] | '\'\'')* '\'';
 
 auto Newick_lexer::to_string(Newick_lexer::Token_kind token_kind) -> std::string_view {
@@ -103,11 +103,33 @@ auto Newick_lexer::get() -> Newick_lexer::int_type {
   return c;
 }
 
+// Characters that end an unquoted label (see the UNQUOTED_LABEL rule above), plus end of input.
+static auto ends_label(std::istream::int_type c) -> bool {
+  switch (c) {
+    case std::istream::traits_type::eof():
+    case ' ':
+    case '\r':
+    case '\n':
+    case '\t':
+    case '(':
+    case ')':
+    case '[':
+    case ']':
+    case '\'':
+    case ':':
+    case ';':
+    case ',':
+      return true;
+    default:
+      return false;
+  }
+}
+
 //WS             : [ \r\n\t]+ -> skip ;
 //ATTRIBUTES     : '[&' .*? ']' ;  // before COMMENT to recognize "[&hello]" as an ATTRIBUTES instead of a COMMENT
 //COMMENT        : '[' .*? ']' -> skip ;
 //NUMBER         : [+-]? [0-9]+ ('.' [0-9]+)? ([eE] [+-]? [0-9]+)? ;
-//UNQUOTED_LABEL : (~[ \r\n\t()[\]':;,])+ ;  // Note: unlike spec, an unquoted label cannot begin with a digit
+//UNQUOTED_LABEL : (~[ \r\n\t()[\]':;,])+ ;  // Note: a NUMBER wins only when it spans a whole token
 //QUOTED_LABEL   : '\'' ([^'] | '\'\'')* '\'';
 //
 auto Newick_lexer::lex_next_token() -> Newick_lexer::Token_kind {
@@ -153,7 +175,14 @@ auto Newick_lexer::lex_next_token() -> Newick_lexer::Token_kind {
 
       default:
         if (std::isdigit(peek_c) || peek_c == '-' || peek_c == '+') {
-          return lex_number() ? Token_kind::k_number : Token_kind::k_invalid;
+          // A NUMBER only wins when it spans a whole token.  Labels like "2A", "1.1.7" or
+          // "1x" start like a number but go on past its end, and are lexed as unquoted
+          // labels, so that a numeric prefix of a label is never taken as a NUMBER (e.g. as
+          // a valid branch length).  Since every character that can follow a NUMBER in the
+          // grammar also ends an unquoted label, no valid tree changes meaning this way.
+          if (lex_number() && ends_label(peek_c)) { return Token_kind::k_number; }
+          lex_unquoted_label();  // Appends the rest of the token to what lex_number() read
+          return Token_kind::k_unquoted_label;
         } else {
           return lex_unquoted_label() ? Token_kind::k_unquoted_label : Token_kind::k_invalid;
         }
@@ -215,30 +244,14 @@ auto Newick_lexer::lex_quoted_label() -> bool {
   }
 }
 
-//UNQUOTED_LABEL : (~[ \r\n\t()[\]':;,])+ ;  // Note: unlike spec, an unquoted label cannot begin with a digit
+//UNQUOTED_LABEL : (~[ \r\n\t()[\]':;,])+ ;  // Note: a NUMBER wins only when it spans a whole token
 auto Newick_lexer::lex_unquoted_label() -> bool {
   auto empty = true;
-  while (true) {
-    switch (peek_c) {
-      case ' ':
-      case '\r':
-      case '\n':
-      case '\t':
-      case '(':
-      case ')':
-      case '[':
-      case ']':
-      case '\'':
-      case ':':
-      case ';':
-      case ',':
-        return not empty;
-      default:
-        get();
-        empty = false;
-        break;
-    }
+  while (not ends_label(peek_c)) {
+    get();
+    empty = false;
   }
+  return not empty;
 }
 
 //ATTRIBUTES     : '[&' .*? ']' ;  // before COMMENT to recognize "[&hello]" as an ATTRIBUTES instead of a COMMENT
@@ -315,7 +328,8 @@ auto Newick_parser::parse_node(Newick_tree& tree, Node_index parent) -> Node_ind
       break;
     }
     case Newick_lexer::Token_kind::k_quoted_label: {
-      tree.at(node).name = unquote(lexer_.lexeme());
+      tree.at(node).name = unquote(lexer_.lexeme());  // Before next_token() invalidates the lexeme
+      lexer_.next_token();
       break;
     }
     default: {
